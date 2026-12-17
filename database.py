@@ -206,12 +206,13 @@ class Database:
         self._con.execute(
             "UPDATE files SET incarnation = lower(hex(randomblob(16))) "
             "WHERE incarnation IS NULL OR incarnation = ''")
-        # Migrate existing 'ok' records to 'approved'
-        self._con.execute(
-            "UPDATE files SET review_state = 'approved' "
-            "WHERE review_state = 'pending' AND status = 'ok' "
-            "AND updated_at < datetime('now', '-1 minute')"
-        )
+        # v1.0.12 (D1): the former per-open "migrate ok → approved" UPDATE is
+        # gone. It was a one-time v0.6 migration that ran on EVERY open, and
+        # its comparison (ISO 'T' updated_at vs datetime('now') with a space)
+        # silently approved every pending row at the first open past UTC
+        # midnight. Review state now changes only by operator action or a
+        # re-scan. The genuine pre-v0.6 upgrade is handled once, inside
+        # _run_migrations, gated on the absence of the review_state column.
         self._con.commit()
         self._seed_lifetime_if_needed()
         # The inode this connection opened (round-5 fix 3): a restore that
@@ -232,17 +233,40 @@ class Database:
         except OSError:
             return False
 
+    # ── R10 (separable) ──────────────────────────────────────────────
+    # The v0.6 "existing ok rows were implicitly approved" translation. Only
+    # ever run for a schema that predates review_state (see _run_migrations).
+    # Comparison uses the normalized timestamp the spec recommended.
+    LEGACY_OK_TO_APPROVED = (
+        "UPDATE files SET review_state = 'approved' "
+        "WHERE review_state = 'pending' AND status = 'ok' "
+        "AND replace(substr(updated_at, 1, 19), 'T', ' ') "
+        "< datetime('now', '-1 minute')"
+    )
+    LEGACY_MIGRATION_MARKER = "migrated_ok_to_approved"
+
     def _run_migrations(self) -> None:
-        """Column migrations inside ONE BEGIN IMMEDIATE transaction (round-3
-        fix 7). SQLite DDL is transactional, so a failure at any step rolls
-        the whole thing back; BEGIN IMMEDIATE takes the write lock up front,
-        so two processes opening the same database migrate one after the
-        other instead of racing the ALTERs."""
+        """Schema detection, DDL, the legacy data upgrade and its marker in
+        ONE BEGIN IMMEDIATE transaction (round-3 fix 7 / R10). SQLite DDL
+        is transactional, so a failure at any step rolls the whole thing
+        back: a database never ends up with the review_state column but
+        without the one-time upgrade having run (the column would then
+        block the upgrade forever on the next open), and the next open
+        simply re-runs the migration cleanly. BEGIN IMMEDIATE takes the
+        write lock up front, so two processes opening the same database
+        migrate one after the other instead of racing the ALTERs."""
         if self._con.in_transaction:
             self._con.commit()
         self._con.execute("BEGIN IMMEDIATE")
         try:
             cols = [r[1] for r in self._con.execute("PRAGMA table_info(files)").fetchall()]
+            # R10: a genuinely pre-v0.6 database has no review_state column.
+            # That (and only that) case still approves its historical ok
+            # rows, once, in the same transaction that adds the column; a
+            # marker is persisted. A modern database — column present —
+            # must never run it, otherwise today's pending review items are
+            # silently approved (the D1 bug).
+            legacy_schema = "review_state" not in cols
             for sql in MIGRATIONS:
                 col = sql.split("ADD COLUMN")[1].strip().split()[0]
                 if col in cols:
@@ -255,10 +279,19 @@ class Database:
                     if col in tcols:
                         continue
                     self._con.execute(sql)
+            if legacy_schema and self.get_poller_state(self.LEGACY_MIGRATION_MARKER) != "1":
+                cur = self._con.execute(self.LEGACY_OK_TO_APPROVED)
+                self._con.execute(
+                    "INSERT OR IGNORE INTO state (key, value) VALUES (?, '1')",
+                    (self.LEGACY_MIGRATION_MARKER,),
+                )
+                log.info("Pre-v0.6 schema detected: approved %d historical ok row(s) "
+                        "as the one-time v0.6 migration", cur.rowcount)
             self._con.execute("COMMIT")
         except BaseException:
-            self._con.rollback()
+            self._con.rollback()          # DDL included: nothing partial survives
             raise
+    # ── end R10 ──────────────────────────────────────────────────────
 
     # ------------------------------------------------------------------
     # Files table

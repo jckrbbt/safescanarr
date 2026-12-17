@@ -807,6 +807,143 @@ class SummaryTests(unittest.TestCase):
             s._reset_db()
 
 
+# ── fix 7: R10 one-transaction migration ─────────────────────────────
+LEGACY_DDL = """
+CREATE TABLE IF NOT EXISTS files (
+    path        TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    size        INTEGER NOT NULL,
+    mtime       REAL NOT NULL,
+    status      TEXT NOT NULL,
+    flagged     INTEGER NOT NULL DEFAULT 0,
+    flag_reason TEXT,
+    updated_at  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS errors (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    path        TEXT NOT NULL,
+    message     TEXT,
+    recorded_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS state (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+
+class MigrationTransactionTests(unittest.TestCase):
+
+    def legacy_db(self, name):
+        path = os.path.join(_BASE, name)
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            try:
+                os.unlink(path + suffix)
+            except FileNotFoundError:
+                pass
+        con = sqlite3.connect(path)
+        con.executescript(LEGACY_DDL)
+        con.execute("INSERT INTO files (path,name,size,mtime,status,flagged,flag_reason,updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    ("/tv/old-ok.mkv", "old-ok.mkv", 1, 1.0, "ok", 0, None, "2025-01-01T00:00:00+00:00"))
+        con.commit()
+        con.close()
+        return path
+
+    def raw_state(self, path):
+        con = sqlite3.connect(path)
+        try:
+            cols = {r[1] for r in con.execute("PRAGMA table_info(files)")}
+            marker = con.execute("SELECT value FROM state WHERE key='migrated_ok_to_approved'").fetchone()
+            return cols, marker
+        finally:
+            con.close()
+
+    def assert_untouched(self, path):
+        cols, marker = self.raw_state(path)
+        self.assertNotIn("review_state", cols, "DDL rolled back too")
+        self.assertNotIn("scan_hash", cols)
+        self.assertIsNone(marker, "no marker without the upgrade")
+
+    @staticmethod
+    def failing_on(needle):
+        """Patch Database's connect() with a proxy whose execute() raises on
+        the first statement containing *needle* — an injected failure at
+        exactly one migration step, after the earlier steps ran."""
+        real_connect = sqlite3.connect
+
+        class Proxy:
+            def __init__(self, con):
+                object.__setattr__(self, "_con", con)
+
+            def execute(self, sql, *a):
+                if needle in sql:
+                    raise sqlite3.OperationalError(f"injected failure at: {sql[:40]}")
+                return self._con.execute(sql, *a)
+
+            def __getattr__(self, name):
+                return getattr(self._con, name)
+
+            def __setattr__(self, name, value):
+                setattr(self._con, name, value)
+
+        return patch.object(database_module.sqlite3, "connect",
+                            lambda *a, **k: Proxy(real_connect(*a, **k)))
+
+    def test_failure_at_the_ddl_step_rolls_back_everything_and_the_reopen_reruns_cleanly(self):
+        path = self.legacy_db("r3-ddl.db")
+        with self.failing_on("ALTER TABLE files ADD COLUMN review_state"), \
+             self.assertRaises(sqlite3.OperationalError):
+            Database(path)
+        self.assert_untouched(path)
+        db = Database(path)
+        self.assertEqual(db.get_file("/tv/old-ok.mkv")["review_state"], "approved")
+        self.assertEqual(db.get_poller_state(Database.LEGACY_MIGRATION_MARKER), "1")
+        db.close()
+
+    def test_failure_at_the_data_update_rolls_back_the_column_and_the_reopen_reruns_cleanly(self):
+        path = self.legacy_db("r3-update.db")
+        with self.failing_on("UPDATE files SET review_state = 'approved'"), \
+             self.assertRaises(sqlite3.OperationalError):
+            Database(path)
+        self.assert_untouched(path)                 # the column is NOT left behind
+        db = Database(path)
+        self.assertEqual(db.get_file("/tv/old-ok.mkv")["review_state"], "approved",
+                         "the one-time upgrade ran on the clean re-run")
+        self.assertEqual(db.get_poller_state(Database.LEGACY_MIGRATION_MARKER), "1")
+        db.close()
+        # Marker present → the modern database never re-approves anything.
+        db = Database(path)
+        db.upsert_file("/tv/new.mkv", "new.mkv", 1, 1.0, status="ok", review_state="pending")
+        db.close()
+        db = Database(path)
+        self.assertEqual(db.get_file("/tv/new.mkv")["review_state"], "pending")
+        db.close()
+
+    def test_failure_at_the_marker_step_rolls_back_the_data_update(self):
+        path = self.legacy_db("r3-marker.db")
+        with self.failing_on("INSERT OR IGNORE INTO state"), \
+             self.assertRaises(sqlite3.OperationalError):
+            Database(path)
+        self.assert_untouched(path)
+        con = sqlite3.connect(path)
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1)
+        con.close()
+        db = Database(path)
+        self.assertEqual(db.get_file("/tv/old-ok.mkv")["review_state"], "approved")
+        db.close()
+
+    def test_modern_database_opens_unchanged_inside_the_transaction(self):
+        db, path = fresh_db("r3-modern.db")
+        db.upsert_file("/tv/pending.mkv", "pending.mkv", 1, 1.0, status="ok", review_state="pending")
+        db.close()
+        db = Database(path)
+        self.assertEqual(db.get_file("/tv/pending.mkv")["review_state"], "pending")
+        self.assertIsNone(db.get_poller_state(Database.LEGACY_MIGRATION_MARKER))
+        self.assertFalse(db._con.in_transaction)
+        db.close()
+
+
 # ── fix 7: R11 scheduler contract ────────────────────────────────────
 class _StopLoop(BaseException):
     pass

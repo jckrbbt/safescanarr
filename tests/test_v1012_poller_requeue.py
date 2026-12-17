@@ -1915,6 +1915,81 @@ class LoopTests(unittest.TestCase):
         self.assertTrue(callable(entrypoint.run_poller))
 
 
+# ── T16 (R10): pending rows survive a reopen ─────────────────────────
+class AutoApproveMigrationTests(unittest.TestCase):
+
+    def test_t16_yesterdays_pending_row_stays_pending_after_reopen(self):
+        db_path = os.path.join(_BASE, "d1.db")
+        db = Database(db_path)
+        yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        db.upsert_file("/tv/yesterday.mkv", "yesterday.mkv", 1, 1.0,
+                       status="ok", review_state="pending")
+        db._con.execute("UPDATE files SET updated_at = ? WHERE path = '/tv/yesterday.mkv'",
+                        (yesterday,))
+        db._con.commit()
+        db.close()
+        db = Database(db_path)             # the first open after UTC midnight
+        row = db.get_file("/tv/yesterday.mkv")
+        self.assertEqual(row["review_state"], "pending")
+        self.assertEqual(row["status"], "ok")
+        # A modern schema never runs the legacy translation, marker or not.
+        self.assertIsNone(db.get_poller_state(Database.LEGACY_MIGRATION_MARKER))
+        db.close()
+
+    # The files/errors/state DDL of 361d553^ (pre-v0.6): no review_state.
+    LEGACY_DDL = """
+CREATE TABLE IF NOT EXISTS files (
+    path        TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    size        INTEGER NOT NULL,
+    mtime       REAL NOT NULL,
+    status      TEXT NOT NULL,
+    flagged     INTEGER NOT NULL DEFAULT 0,
+    flag_reason TEXT,
+    updated_at  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS errors (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    path        TEXT NOT NULL,
+    message     TEXT,
+    recorded_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS state (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+    def test_r10_genuine_pre_v06_schema_is_migrated_once(self):
+        db_path = os.path.join(_BASE, "legacy.db")
+        con = sqlite3.connect(db_path)
+        con.executescript(self.LEGACY_DDL)
+        con.execute(
+            "INSERT INTO files (path,name,size,mtime,status,flagged,flag_reason,updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            ("/tv/old-ok.mkv", "old-ok.mkv", 1, 1.0, "ok", 0, None, "2025-01-01T00:00:00+00:00"))
+        con.execute(
+            "INSERT INTO files (path,name,size,mtime,status,flagged,flag_reason,updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            ("/tv/old-err.mkv", "old-err.mkv", 1, 1.0, "error", 0, None, "2025-01-01T00:00:00+00:00"))
+        con.commit()
+        con.close()
+        self.assertNotIn("review_state", {r[1] for r in sqlite3.connect(db_path).execute(
+            "PRAGMA table_info(files)")})
+        db = Database(db_path)                       # direct upgrade from < v0.6
+        self.assertEqual(db.get_file("/tv/old-ok.mkv")["review_state"], "approved",
+                         "historical ok rows were implicitly approved before v0.6")
+        self.assertEqual(db.get_file("/tv/old-err.mkv")["review_state"], "pending")
+        self.assertEqual(db.get_poller_state(Database.LEGACY_MIGRATION_MARKER), "1")
+        # Rows reviewed AFTER the migration are ordinary pending rows.
+        db.upsert_file("/tv/new.mkv", "new.mkv", 1, 1.0, status="ok", review_state="pending")
+        db._con.execute("UPDATE files SET updated_at = '2025-01-02T00:00:00+00:00' "
+                        "WHERE path = '/tv/new.mkv'")
+        db._con.commit()
+        db.close()
+        db = Database(db_path)
+        self.assertEqual(db.get_file("/tv/new.mkv")["review_state"], "pending")
+        db.close()
 
 
 # ── R11: scheduler re-arm ────────────────────────────────────────────
