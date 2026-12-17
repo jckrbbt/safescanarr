@@ -112,7 +112,7 @@ class ArrRejectTests(unittest.TestCase):
                 "data": [{"id": 1, "path": "/tv/Show"}]
             },
             ("GET", f"/api/v3/episodefile?seriesId=1"): {
-                "data": [{"id": 10, "seriesId": 1, "path": _norm(file_path)}]
+                "data": [{"id": 10, "seriesId": 1, "path": _norm(file_path), "size": 1234}]
             },
             ("GET", "/api/v3/episode?seriesId=1&episodeFileId=10"): {
                 "data": [{"id": 100}]
@@ -152,7 +152,13 @@ class ArrRejectTests(unittest.TestCase):
         port = self.server.server_address[1]
         cfg = _Cfg(f"http://127.0.0.1:{port}")
 
-        reports = arr.reject_in_arr(file_path, cfg, delete_file_in_arr=True)
+        # Round 8: the destructive part needs version-bound move provenance
+        # (written only by a completed, verified move of this version) and
+        # the analyzed size.
+        provenance = {"moved_at": "2024-01-01T00:00:00+00:00", "scan_hash": "h", "size": 1234,
+                      "destination": "/q/Show S01E01.mkv", "deleted": False}
+        reports = arr.reject_in_arr(file_path, cfg, delete_file_in_arr=True,
+                                    expected_size=1234, provenance=provenance)
 
         self.assertEqual(len(reports), 1)
         r = reports[0]
@@ -467,44 +473,29 @@ class ArrRejectTests(unittest.TestCase):
         self.assertIn("check the arr log", r["reason"])
         self.assertTrue(any("check the arr log" in m for m in ctx.output))
 
-    # t9 path mismatch resolves via basename fallback; unknown file -> matched=False
-    def test_basename_fallback_and_unknown_file(self):
+    # t9 (round 7) a basename-only match is NO match: the arr's record for
+    # another file at another path is neither deleted nor blocklisted;
+    # unknown file -> matched=False
+    def test_basename_match_is_not_a_match_and_unknown_file(self):
         file_path = "/tv/Show/Season 01/Show S01E01.mkv"
         responses = {
             ("GET", "/api/v3/series"): {"data": [{"id": 1, "path": "/tv/Show"}]},
             ("GET", "/api/v3/episodefile?seriesId=1"): {
                 "data": [{"id": 10, "seriesId": 1, "path": "/other/path/Show S01E01.mkv"}]
             },
-            ("GET", "/api/v3/episode?seriesId=1&episodeFileId=10"): {"data": [{"id": 100}]},
             ("DELETE", "/api/v3/episodefile/10"): {"status": 200},
-            ("GET", "/api/v3/history/series?seriesId=1&eventType=3"): {
-                "data": {
-                    "records": [
-                        {"id": 33, "eventType": 3, "downloadId": "d1",
-                         "data": {"fileId": "10", "importedPath": "/other/path/Show S01E01.mkv"},
-                         "date": "2024-01-01T00:00:00Z"}
-                    ]
-                }
-            },
-            ("GET", "/api/v3/history?downloadId=d1&eventType=1&pageSize=50"): {
-                "data": {
-                    "records": [
-                        {"id": 77, "eventType": 1, "downloadId": "d1",
-                         "sourceTitle": "Show.S01E01.1080p", "date": "2023-12-31T00:00:00Z"}
-                    ]
-                }
-            },
             ("POST", "/api/v3/history/failed/77"): {"status": 200},
-            ("GET", "/api/v3/blocklist?page=1&pageSize=50&sortKey=date&sortDirection=descending&seriesIds=1"): {
-                "data": {"records": [{"id": 99, "sourceTitle": "Show.S01E01.1080p"}]}
-            },
         }
         self.server = _start_server(responses)
         port = self.server.server_address[1]
         cfg = _Cfg(f"http://127.0.0.1:{port}")
 
         reports = arr.reject_in_arr(file_path, cfg, delete_file_in_arr=True)
-        self.assertTrue(reports[0]["matched"])
+        self.assertFalse(reports[0]["matched"])
+        self.assertEqual(reports[0]["reason"], "no episode file found")
+        self.assertFalse(self.server.requests and any(
+            req["method"] in ("DELETE", "POST") for req in self.server.requests),
+            "a basename-only match issued nothing destructive")
 
         # Unknown file: no series match and parse returns nothing
         self.server.requests.clear()

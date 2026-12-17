@@ -142,24 +142,36 @@ def analyse_video(video_path: str, threshold: float = 0.6,
 
         log.info("NudeNet: analysing %d frames", len(frames))
         hits = []
+        analysed = 0                 # frames the detector actually judged
 
         for frame_path in frames:
             try:
                 detections = detector.detect(frame_path)
-                for det in detections:
-                    label = det.get("class", "")
-                    conf  = float(det.get("score", 0))
-                    if label in NSFW_LABELS and conf >= threshold:
-                        frame_num = Path(frame_path).stem
-                        hits.append({
-                            "label":      label,
-                            "confidence": round(conf, 3),
-                            "frame":      frame_num,
-                        })
-                        log.info("NudeNet hit: %s %.0f%% in %s",
-                                 label, conf * 100, frame_num)
             except Exception as e:
                 log.warning("NudeNet error on frame %s: %s", frame_path, e)
+                continue
+            analysed += 1
+            for det in detections or []:
+                label = det.get("class", "")
+                conf  = float(det.get("score", 0))
+                if label in NSFW_LABELS and conf >= threshold:
+                    frame_num = Path(frame_path).stem
+                    hits.append({
+                        "label":      label,
+                        "confidence": round(conf, 3),
+                        "frame":      frame_num,
+                    })
+                    log.info("NudeNet hit: %s %.0f%% in %s",
+                             label, conf * 100, frame_num)
+
+        if analysed == 0:
+            # Not one frame was judged: that is an analysis failure, never
+            # a clean verdict (round-4 fix 1). max_conf stays 0.0 but the
+            # caller records status='error' (exit 4) because error is set.
+            log.error("NudeNet: none of the %d extracted frames of %s could be analysed",
+                      len(frames), video_path)
+            result["error"] = "no frame could be analysed (%d extracted)" % len(frames)
+            return result
 
         if hits:
             result["flagged"]  = True

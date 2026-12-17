@@ -146,7 +146,7 @@ function navigateTo(page) {
     if (TABS.includes(page)) loadPage(page);
     if (page === "config")   loadConfig();
     if (page === "logs")     loadLogs();
-    if (page === "stats")    loadStatsPage();
+    if (page === "stats")  { loadStats(); loadStatsPage(); }   // loadStatsPage → loadMissingList
   }
   if (document.startViewTransition && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
     document.startViewTransition(function() { applyNav(); });
@@ -229,6 +229,10 @@ async function loadStats() {
       if (bnav)  bnav.textContent  = n > 0 ? n : "";
       if (count) count.textContent = n + " item" + (n !== 1 ? "s" : "");
     });
+    // The "Missing files" count and section visibility are NOT set here:
+    // they come from the same /api/sheets?state=missing response that
+    // renders the list (loadMissingList), so the number shown can never
+    // drift from the rows shown (round-3 fix 8).
   } catch(e) {}
 }
 
@@ -376,7 +380,23 @@ function renderTab(tab) {
 
     var sourceRetainedChip = "";
     if (sheet.source_retained) {
-      sourceRetainedChip = '<div class="source-retained-chip" title="Source file could not be removed from the library. Approving will delete this quarantine copy.">Copied - source still in place</div>';
+      sourceRetainedChip = '<div class="source-retained-chip" title="Source file could not be removed from the library. Approving does not delete this copy: when the file in place is verified to be the same analyzed version, the copy is marked redundant and kept until you remove it explicitly.">Copied - source still in place</div>';
+    }
+    if (sheet.redundant_copy) {
+      // Round 8: the approval kept the copy (never deleted automatically);
+      // removal is a separate, explicit action that re-verifies the media in
+      // place right before the copy goes.
+      sourceRetainedChip += '<div class="source-retained-chip" title="' + escapeHtml(sheet.redundant_copy) + '">Redundant copy kept at ' + escapeHtml(sheet.redundant_copy) + '</div>';
+    }
+    if (sheet.application === "failed" || sheet.application === "pending") {
+      // The operator's recorded decision was not applied (or is still
+      // unapplied): surfaced as such, never shown as completed (round 8).
+      sourceRetainedChip += '<div class="source-retained-chip" title="' + escapeHtml(sheet.application_reason || "") + '">Decision not applied (' + escapeHtml(sheet.application) + (sheet.application_reason ? "): " + escapeHtml(sheet.application_reason) : "") + '</div>';
+    }
+    if (sheet.last_error) {
+      // A recorded failure newer than the row's last state change (round-7
+      // fix 2): e.g. a queued decision that could not be delivered.
+      sourceRetainedChip += '<div class="source-retained-chip" title="' + escapeHtml(sheet.last_error) + '">Last action failed — see Logs</div>';
     }
 
     var imgHtml = '<div class="sheet-img-placeholder">No sheet</div>';
@@ -437,14 +457,21 @@ function renderActions(tab, idx, sheet) {
       '</div>';
   }
   if (tab === "approved") {
+    var removeCopy = sheet.redundant_copy
+      ? '<button class="btn btn-secondary btn-sm" onclick="confirmRemoveCopy(\'approved\',' + idx + ')" title="Remove the redundant quarantine copy at ' + escapeHtml(sheet.redundant_copy) + '. The media in place is verified to be the analyzed version again right before the copy is removed.">Remove redundant copy</button>'
+      : '';
     return '<div class="sheet-actions">' +
       '<button class="btn btn-secondary btn-sm" onclick="singleAction(\'approved\',\'requeue\',' + idx + ')">↻ Re-queue</button>' +
+      removeCopy +
       '</div>';
   }
   if (tab === "quarantined") {
-    var approveLabel = sheet.source_retained ? 'Approve (delete copy)' : 'Restore';
+    var approveLabel = sheet.source_retained ? 'Approve (copy kept)' : 'Restore';
+    var approveTitle = sheet.source_retained
+      ? 'Approves the media in place. The quarantine copy is never deleted automatically: it is marked redundant and kept until you remove it explicitly from the Approved tab.'
+      : 'Returns the video to its original location (or a restored sibling when a newer file occupies it).';
     return '<div class="sheet-actions">' +
-      '<button class="btn btn-success btn-sm" onclick="singleAction(\'quarantined\',\'approve\',' + idx + ')">✓ ' + escapeHtml(approveLabel) + '</button>' +
+      '<button class="btn btn-success btn-sm" onclick="singleAction(\'quarantined\',\'approve\',' + idx + ')" title="' + approveTitle + '">✓ ' + escapeHtml(approveLabel) + '</button>' +
       '<button class="btn btn-danger btn-sm" onclick="confirmSingle(\'quarantined\',\'reject\',' + idx + ')">✗ Delete</button>' +
       '</div>';
   }
@@ -544,6 +571,18 @@ function confirmBulkAction(tab, action) {
   );
 }
 
+function confirmRemoveCopy(tab, idx) {
+  // Round 8: the redundant quarantine copy is removed only by this explicit
+  // action; the media in place is verified again right before the copy goes.
+  var stem = window._stems[tab][idx];
+  showModal(
+    "Remove redundant copy?",
+    "This removes the redundant quarantine copy of \"" + stem + "\". The media in place must still be the analyzed version — it is verified again right before the copy is removed; otherwise the copy is kept.",
+    async function() { closeModal(); await singleAction(tab, "remove-redundant-copy", idx); },
+    "danger"
+  );
+}
+
 async function performAction(action, stems) {
   var endpoints = {
     "approve":           "/api/sheets/approve",
@@ -551,14 +590,30 @@ async function performAction(action, stems) {
     "quarantine-single": "/api/sheets/quarantine",
     "requeue":           "/api/sheets/requeue",
     "remove-rejected":   "/api/sheets/remove-rejected",
+    "remove-redundant-copy": "/api/sheets/remove-redundant-copy",
   };
   var url = endpoints[action];
   if (!url) return;
 
+  if (action === "remove-redundant-copy") {
+    var resC  = await apiFetch(url, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({stems:stems})});
+    var dataC = await resC.json();
+    if (resC.ok) {
+      (dataC.removed || []).forEach(function(r) { toast("Redundant copy removed: " + r.path); });
+    } else {
+      var whyC = (dataC.failed || []).map(function(f) { return f[0] + ": " + f[1]; }).join("; ");
+      toast("Error: " + (whyC || dataC.message || "unknown"), true);
+    }
+    return;
+  }
+
   if (action === "quarantine-single") {
     var res  = await apiFetch(url, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({stem:stems[0]})});
-    var data = await res.json();
-    toast(res.ok ? "Moved to quarantine ⚠" : "Error: " + (data.message || "unknown"), !res.ok);
+    var data  = await res.json();
+    if (res.ok && data.queued)
+      toast("Decision recorded — a scan of the file is still running; it is applied when the scan finishes");
+    else
+      toast(res.ok ? "Moved to quarantine ⚠" : "Error: " + (data.message || "unknown"), !res.ok);
     return;
   }
   if (action === "requeue") {
@@ -567,7 +622,7 @@ async function performAction(action, stems) {
       var d2   = await res2.json();
       if (!res2.ok) { toast("Error: " + (d2.message || "unknown"), true); return; }
     }
-    toast("Re-queued ✓ — check Review shortly");
+    toast("Re-queued ✓ — sheet and analysis are refreshed; a verdict on the same bytes is kept");
     return;
   }
   if (action === "remove-rejected") {
@@ -581,12 +636,33 @@ async function performAction(action, stems) {
   var data4 = await res4.json();
   var labels = {approve:"Approved ✓", reject:"Rejected ✗"};
   if (res4.ok) {
-    toast((labels[action] || "Done") + " (" + stems.length + ")");
+    var n = (data4.queued || []).length;
+    if (n)
+      toast("Decision recorded on " + n + " item" + (n > 1 ? "s" : "") +
+            " — a scan is still running on them; the decision is applied when it finishes");
+    else
+      toast((labels[action] || "Done") + " (" + stems.length + ")");
+    // Approvals that could not return to the occupied original path report
+    // where the media actually went (round-6 fix 2).
+    (data4.restored || []).forEach(function(r) {
+      toast("Restored to " + r.restored_to + " — the original path is occupied by a newer file", true);
+    });
+    // Round 8: an approval never deletes a source-retained copy; it is
+    // marked redundant and kept, shown here with its path.
+    (data4.redundant || []).forEach(function(r) {
+      toast("Redundant copy kept at " + r.path + " — remove it explicitly from the Approved tab when you no longer need it", true);
+    });
     if (data4.warnings && data4.warnings.length) {
       data4.warnings.forEach(function(w) { toast(w, true); });
     }
   } else {
-    toast("Error: " + (data4.message || "unknown"), true);
+    // Per-item reasons (round-7 fix 2): a decision that could not be carried
+    // out says why — "failed" is [[stem, reason], ...]. A decision carried
+    // out but NOT recorded as completed (a newer decision is on record) is
+    // listed under "unapplied" — never acknowledged as done (round 8).
+    var why = (data4.failed || []).concat(data4.unapplied || [])
+      .map(function(f) { return f[0] + ": " + f[1]; }).join("; ");
+    toast("Error: " + (why || data4.message || "unknown"), true);
   }
 }
 
@@ -615,10 +691,35 @@ function setScanRunning(running) {
 async function toggleScan() {
   if (scanRunning) {
     var res = await apiFetch("/api/scan/stop", {method:"POST"});
-    if (res.ok) { setScanRunning(false); toast("Scan stopping — current file will finish first"); }
+    var body = null;
+    try { body = await res.json(); } catch(e) {}
+    if (res.ok) {
+      setScanRunning(false);
+      // "stopping" is a REQUEST the scanner honours between files; the
+      // restore deferral (409) and "not_running" are shown, not swallowed
+      // (round-7 fix 5).
+      if (body && body.status === "not_running") toast("No scan is running");
+      else toast("Scan stopping — the current file will finish first");
+    } else {
+      // e.g. 409 "a database restore is in progress": the stop was NOT recorded, the scan keeps running.
+      toast((body && body.message) || "Scan stop refused", true);
+    }
   } else {
     var res2 = await apiFetch("/api/scan", {method:"POST"});
-    if (res2.ok) { setScanRunning(true); toast("Scan started — check Logs for progress"); }
+    var launched = null;
+    try { launched = await res2.json(); } catch(e) {}
+    if (res2.ok) {
+      // "spawned" (round-6 fix 5, round-7 fix 5): the child was launched under
+      // the admission claim, but the launch marker is not proof of a running
+      // scan — the child may already have deferred (exit 6). The button follows
+      // the status endpoint, never the launch.
+      toast("Scan launched — whether it runs is shown by the button status and the Logs");
+      checkScanStatus();
+    }
+    else {
+      // Not started (e.g. "deferred: a database restore is in progress"): show why.
+      toast((launched && launched.message) || "Scan not started", true);
+    }
   }
 }
 
@@ -846,11 +947,11 @@ async function loadStatsPage() {
     }
 
     var summary =
-      card("stat-card--hero", "Total Scanned", total, "", "var(--text)") +
-      card("", "Approved",  (by.approved  || 0), pct(by.approved  || 0) + "% of total", "var(--accent2)") +
-      card("", "Pending",   (by.pending   || 0), pct(by.pending   || 0) + "% of total", "var(--accent)") +
-      card("", "Quarantined",(by.quarantined||0), pct(by.quarantined||0) + "% of total", "var(--warn)") +
-      card("", "Rejected",  (by.rejected  || 0), pct(by.rejected  || 0) + "% of total", "var(--danger)");
+      card("stat-card--hero", "Total Scanned (lifetime)", total, "", "var(--text)") +
+      card("", "Approved (lifetime)",  (by.approved  || 0), pct(by.approved  || 0) + "% of total", "var(--accent2)") +
+      card("", "Pending (current)",   (by.pending   || 0), pct(by.pending   || 0) + "% of total", "var(--accent)") +
+      card("", "Quarantined (lifetime)",(by.quarantined||0), pct(by.quarantined||0) + "% of total", "var(--warn)") +
+      card("", "Rejected (lifetime)",  (by.rejected  || 0), pct(by.rejected  || 0) + "% of total", "var(--danger)");
 
     function labelBar(label, n, colorVar) {
       var p = pct(n);
@@ -901,10 +1002,143 @@ async function loadStatsPage() {
         '<div class="stats-panel">' + autoManual + '</div>' +
         '<div class="stats-panel">' + reviewQuality + '</div>' +
       '</div>';
+    await loadMissingList();
   } catch (e) {
     clearState(state);
     renderState(state, "error", {title: "Could not load stats", body: e.message, action: {label: "Retry", onClick: loadStatsPage}});
   }
+}
+
+// Records whose file left the library (status='missing'): listed here, never
+// in the state tabs, and removed only by an explicit operator action — the
+// purge here or "Clean Database" in Config, both under the same protection
+// (missing ≥ 7 days, confirmed gone again now, trusted watch root that
+// carries the operator's `.safescanarr-root` sentinel file).
+// This one response is authoritative for the section: the count in the
+// header and the section's visibility derive from the rows listed here,
+// never from a separate /api/stats fetch (round-3 fix 8). When the list
+// cannot be fetched, rows, count and visibility are cleared TOGETHER and
+// the purge button is disabled (round-4 fix 6): a stale count next to an
+// empty list must never offer a purge.
+// The purge confirmation is bound to the row set the operator saw
+// (round-5b fix 3, round-6 fix 6): the epoch is bumped at refresh START and
+// again at completion, a response that a NEWER load superseded is discarded,
+// and the purge request carries the exact {path, revision} rows the
+// operator confirmed — the server removes only those.
+var _missingListEpoch = 0;
+// True while a missing-list load is in flight (round-7 fix 6): no purge
+// confirmation may be opened over rows that are about to be replaced.
+var _missingListLoading = false;
+
+async function loadMissingList() {
+  var list = document.getElementById("missing-list");
+  if (!list) return;
+  var mc = document.getElementById("missing-count");
+  var ms = document.getElementById("missing-section");
+  var mr = document.getElementById("missing-result");
+  var pb = document.getElementById("missing-purge");
+  var epoch = ++_missingListEpoch;             // invalidate at refresh START
+  _missingListLoading = true;
+  window._missingRows = null;                  // rows on screen are stale until this load lands
+  if (pb) pb.disabled = true;
+  try {
+    var res  = await apiFetch("/api/sheets?state=missing");
+    var rows = await res.json();
+    if (epoch !== _missingListEpoch) return;    // a newer load superseded this one
+    window._missingRows = rows;                 // what a purge confirms (round-6 fix 6)
+    list.innerHTML = rows.map(function(r) {
+      return '<div class="stat-row"><span class="stat-row-label" title="' + escapeHtml(r.source_path) + '">' +
+             escapeHtml(r.source_path) + '</span><span class="stat-row-value">' + escapeHtml(r.review_state) + '</span></div>';
+    }).join("");
+    if (mc) mc.textContent = rows.length;
+    if (ms) ms.style.display = rows.length > 0 ? "" : "none";
+    if (pb) pb.disabled = false;
+    if (mr && String(mr.className).indexOf("error") >= 0) {
+      // recovery clears the old refusal notice (round-6 fix 6)
+      mr.className = "test-result";
+      mr.textContent = "";
+    }
+  } catch (e) {
+    if (epoch !== _missingListEpoch) return;
+    list.innerHTML = "";
+    if (mc) mc.textContent = "0";
+    if (ms) ms.style.display = "none";
+    if (pb) pb.disabled = true;
+    if (mr) {
+      mr.className = "test-result error";
+      mr.textContent = "✗ Could not load the missing list: " + (e && e.message ? e.message : "network error") +
+                       " — purge disabled until it loads";
+    }
+  } finally {
+    if (epoch === _missingListEpoch) {   // completed (a superseded load leaves the flag to the newer one)
+      _missingListEpoch++;
+      _missingListLoading = false;
+    }
+  }
+}
+
+async function purgeMissing() {
+  var n = document.getElementById("missing-count").textContent;
+  var result = document.getElementById("missing-result");
+  if (_missingListLoading || !window._missingRows) {
+    // No confirmation over rows a load is about to replace (round-7 fix 6).
+    result.className   = "test-result error";
+    result.textContent = "✗ Not purged: the missing list is loading — wait for it and purge again";
+    return;
+  }
+  var epoch = _missingListEpoch;
+  // The exact rows the operator is confirming (path + revision + row
+  // identity), captured with the list they saw (round-6 fix 6, round-7
+  // fix 6: the incarnation never matches a different record of the path).
+  var confirmedRows = (window._missingRows || []).map(function(r) {
+    return {path: r.source_path, revision: r.revision, incarnation: r.incarnation};
+  });
+  showModal("Purge missing records",
+    "Try to delete the " + n + " record(s) labelled missing? A record is deleted only if it has been missing for at least 7 days, its file is confirmed gone again right now, and its watch folder's mount is trusted and contains the operator-created `.safescanarr-root` sentinel file; every other record is kept and listed with the reason. Only the records listed below are eligible — the purge removes exactly the " + confirmedRows.length + " row(s) you saw, at the revision and record identity you saw; anything that changed, was re-created or is no longer listed since is kept and reported. Of the deleted records, only a contact sheet owned by that one record is removed; a sheet of a rejected record stays as the audit trail, a sheet shared with another record stays, and a sheet that cannot be removed is kept (logged). This removes records and sheets only — it never touches media files. This cannot be undone.",
+    async function() {
+      if (epoch !== _missingListEpoch || _missingListLoading) {
+        // The list refreshed or changed while this confirmation was open
+        // (or a load is in flight): the rows on screen are not the ones it
+        // described.
+        closeModal();
+        result.className   = "test-result error";
+        result.textContent = "✗ Not purged: the missing list changed since this confirmation was shown — review it and purge again";
+        return;
+      }
+      closeModal();
+      result.className = "test-result";
+      result.textContent = "Purging…";
+      var res;
+      try {
+        res = await apiFetch("/api/missing/purge", {method:"POST",
+                            headers:{"Content-Type":"application/json"},
+                            body:JSON.stringify({rows: confirmedRows})});
+      } catch (e) {
+        result.className   = "test-result error";
+        result.textContent = "✗ Purge failed: " + (e && e.message ? e.message : "network error");
+        return;
+      }
+      var data = null;
+      try { data = await res.json(); } catch (e) {}
+      if (!res.ok || !data || data.status !== "ok") {
+        result.className   = "test-result error";
+        result.textContent = "✗ Purge failed" + (data && data.message ? ": " + data.message : "");
+        return;
+      }
+      result.className   = "test-result success";
+      var text = "✓ Removed " + data.removed + " record" + (data.removed !== 1 ? "s" : "") +
+        (data.sheets ? " and " + data.sheets + " sheet" + (data.sheets !== 1 ? "s" : "") : "");
+      if (data.skipped) {
+        var reasons = {};
+        (data.refused || []).forEach(function(r) { reasons[r.reason] = (reasons[r.reason] || 0) + 1; });
+        var parts = Object.keys(reasons).map(function(k) { return reasons[k] + " " + k; });
+        text += ", kept " + data.skipped + " (" + parts.join("; ") + ")";
+      }
+      result.textContent = text;
+      // ONE refresh of the list after a purge (round-4 fix 6):
+      // loadStatsPage() re-renders the page and ends in loadMissingList().
+      loadStats(); loadStatsPage();
+    }, 'danger');
 }
 
 // ── Config ────────────────────────────────────────────────────────
@@ -1206,11 +1440,14 @@ async function cleanDatabase() {
   result.className   = res.ok ? "test-result success" : "test-result error";
   if (res.ok) {
     var parts = [];
-    if (data.removed > 0) parts.push(data.removed + " stale record" + (data.removed > 1 ? "s" : ""));
+    if (data.removed > 0) parts.push(data.removed + " missing record" + (data.removed > 1 ? "s" : ""));
     if (data.sheets  > 0) parts.push(data.sheets  + " contact sheet" + (data.sheets  > 1 ? "s" : ""));
-    result.textContent = parts.length > 0 ? "✓ Removed " + parts.join(" and ") : "✓ Database is clean";
+    var text = parts.length > 0 ? "✓ Removed " + parts.join(" and ") : "✓ Nothing to remove";
+    if (data.refused) text += ", kept " + data.refused + " (missing for less than 7 days, not confirmable right now, or the watch root has no .safescanarr-root sentinel file)";
+    result.textContent = text;
   } else {
-    result.textContent = "✗ Clean failed";
+    result.className = "test-result error";
+    result.textContent = "✗ Clean failed" + (data && data.message ? ": " + data.message : "");
   }
 }
 
@@ -1404,7 +1641,7 @@ function buildLightboxContent(lb, src, tab, idx) {
       '<button class="btn btn-danger lb-action" data-action="reject">✗ Reject</button>' +
       '</div>';
   } else if (tab === "quarantined" && idx != null) {
-    var lbApproveLabel = sheet.source_retained ? 'Approve (delete copy)' : 'Restore';
+    var lbApproveLabel = sheet.source_retained ? 'Approve (copy kept)' : 'Restore';
     actionsHtml = '<div class="lb-actions">' +
       '<button class="btn btn-success lb-action" data-action="approve">' + escapeHtml(lbApproveLabel) + '</button>' +
       '<button class="btn btn-danger lb-action" data-action="reject">✗ Delete</button>' +

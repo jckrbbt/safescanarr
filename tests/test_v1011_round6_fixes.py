@@ -387,19 +387,21 @@ class Round6FixTests(unittest.TestCase):
         self.assertIsNone(self.marker("sonarr_last_id"))
         self.assertIsNone(self.marker("radarr_last_id"))
         # Real consumption: a benign mocked history response is polled
-        # with the REAL poll functions; the cursors resynchronize.
+        # with the REAL poll functions; the cursors resynchronize and the
+        # watched path lands in the durable scan queue (v1.0.12: the poller
+        # no longer Popens a scanner per record). The same fake record
+        # serves the rename-type request too, where it has no `path` key
+        # (counted as nopath), so one record → one queue row per service;
+        # path is the queue's primary key, so both services' rows for
+        # /benign/clip.mp4 collapse into one.
         config_lock.mutate(lambda v: v.update(
             sonarr_api_key="benign-local-key",
             radarr_api_key="benign-local-key",
             watch_folders=["/benign"]))
-        triggered = []
         with patch.object(poller, "api_get",
                           lambda *a, **kw: {"records": [
                               {"id": 7, "data": {"importedPath":
-                                                 "/benign/clip.mp4"}}]}), \
-             patch.object(poller, "trigger_scanner",
-                          lambda path, source, c: triggered.append(
-                              (path, source))):
+                                                 "/benign/clip.mp4"}}]}):
             outcomes = {}
             with s.db_lease() as db:
                 for name in ("sonarr", "radarr"):
@@ -408,8 +410,13 @@ class Round6FixTests(unittest.TestCase):
                         outcomes[name] = "ok"
                     except Exception as e:
                         outcomes[name] = f"{type(e).__name__}: {e}"
+                queued = [(r["path"], r["source"], r["reason"], r["history_id"])
+                          for r in db.list_ready_scans(10, "9999")]
         self.assertEqual(outcomes, {"sonarr": "ok", "radarr": "ok"})
-        self.assertEqual(len(triggered), 2)
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(queued[0][0], "/benign/clip.mp4")
+        self.assertIn(queued[0][1], ("sonarr", "radarr"))
+        self.assertEqual(queued[0][2:], ("imported", 7))
         self.assertEqual(self.marker("sonarr_last_id"), "7")
         self.assertEqual(self.marker("radarr_last_id"), "7")
 
@@ -425,11 +432,11 @@ class Round6FixTests(unittest.TestCase):
         with patch.object(poller, "api_get",
                           lambda *a, **kw: {"records": [
                               {"id": 3, "data": {"importedPath":
-                                                 "/benign/clip.mp4"}}]}), \
-             patch.object(poller, "trigger_scanner",
-                          lambda path, source, c: None):
+                                                 "/benign/clip.mp4"}}]}):
             with s.db_lease() as db:
                 poller.poll_sonarr(db)  # must not raise
+                queued = [r["path"] for r in db.list_ready_scans(10, "9999")]
+        self.assertEqual(queued, ["/benign/clip.mp4"])
         self.assertEqual(self.marker("sonarr_last_id"), "3")
 
 

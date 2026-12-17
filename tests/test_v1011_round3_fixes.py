@@ -366,15 +366,29 @@ class Round3FixTests(unittest.TestCase):
         # stage files may remain.
         self.login(True)
         blob = self.backup()
+        # Since the round-4 admission barrier the two restores serialize
+        # (the second waits at the barrier for the first to publish), so
+        # each worker uses its own client with the same cookie and a
+        # pre-computed CSRF token: one shared test client's cookie jar
+        # cannot serve two in-flight requests that overlap for seconds.
+        cookie = self.a.get_cookie(COOKIE).value
+        token = self.csrf(self.a)
+        clients = []
+        for _ in range(2):
+            c = s.app.test_client()
+            c.set_cookie(COOKIE, cookie)
+            clients.append(c)
         res = {}
 
-        def worker(key):
-            res[key] = self.restore(blob)
+        def worker(key, c):
+            res[key] = c.post("/api/backup/restore/db",
+                              data={"file": (io.BytesIO(blob), "bk.db")},
+                              headers={"X-CSRF-Token": token})
 
-        t1 = threading.Thread(target=worker, args=("a",))
-        t2 = threading.Thread(target=worker, args=("b",))
+        t1 = threading.Thread(target=worker, args=("a", clients[0]))
+        t2 = threading.Thread(target=worker, args=("b", clients[1]))
         t1.start(); t2.start()
-        t1.join(30); t2.join(30)
+        t1.join(60); t2.join(60)
         self.assertFalse(t1.is_alive())
         self.assertFalse(t2.is_alive())
         self.assertEqual(res["a"].status_code, 200,
@@ -421,14 +435,21 @@ class Round3FixTests(unittest.TestCase):
                                   name="good-restore")
             tg.start()
             self.assertTrue(good_enters.wait(10))
-            # the failing restore runs (and fails) while the good one is
-            # still mid-flight; its cleanup must not touch the good one
+            # The failing restore starts while the good one is still
+            # mid-flight. Since round-4 fix 2 a restore holds the EXCLUSIVE
+            # admission claim from before its preflight through publication,
+            # so the second one WAITS at the barrier (bounded) instead of
+            # staging beside it; its later cleanup still must not touch the
+            # good one's stage.
             tb = threading.Thread(target=worker, args=(bad, "bad"),
                                   name="bad-restore")
             tb.start()
-            tb.join(30)
+            tb.join(0.5)
+            self.assertTrue(tb.is_alive(), "the second restore waits at the admission barrier")
+            self.assertNotIn("bad", res)
             release.set()
             tg.join(30)
+            tb.join(30)
         self.assertFalse(tg.is_alive())
         self.assertFalse(tb.is_alive())
         self.assertEqual(res["bad"].status_code, 500)

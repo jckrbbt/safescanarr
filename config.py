@@ -39,6 +39,9 @@ _DEFAULTS = {
     "radarr_api_key":          "",
     "polling_enabled":         False,
     "poll_interval_seconds":   600,
+    # v1.0.12 poller queue (config-file only, not in the web UI)
+    "max_concurrent_scans":    2,     # scanner children the poller runs at once
+    "poll_max_pages":          20,    # history pages (100 records) per event type per cycle
     "scan_schedule_enabled":   False,
     "scan_schedule":           "daily",
     # NSFW Detection zones
@@ -328,6 +331,15 @@ def _resolve_quarantine_dir(cfg: dict) -> str:
     return d if d else os.path.join(_base_dir(), "quarantine")
 
 
+def _clamped_int(value, default: int, lo: int, hi: int) -> int:
+    """int(value) clamped to [lo, hi]; anything unparsable yields *default*."""
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, n))
+
+
 class Config:
     def __init__(self):
         cfg = _load()
@@ -339,6 +351,8 @@ class Config:
         self.RADARR_API_KEY          = cfg["radarr_api_key"]
         self.POLLING_ENABLED         = cfg.get("polling_enabled", False)
         self.POLL_INTERVAL_SECONDS   = cfg["poll_interval_seconds"]
+        self.MAX_CONCURRENT_SCANS    = _clamped_int(cfg.get("max_concurrent_scans"), 2, 1, 8)
+        self.POLL_MAX_PAGES          = _clamped_int(cfg.get("poll_max_pages"), 20, 1, 200)
         self.SCAN_SCHEDULE_ENABLED   = cfg.get("scan_schedule_enabled", False)
         self.SCAN_SCHEDULE           = cfg.get("scan_schedule", "daily")
         # Zones

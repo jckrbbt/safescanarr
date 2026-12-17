@@ -5,11 +5,9 @@ entrypoint.py — starts poller, midnight scheduler, and web server.
 
 import logging
 import os
-import subprocess
 import sys
 import threading
 import time
-import traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -35,24 +33,12 @@ SCANNER = str(_APP_DIR / "scanner.py")
 
 
 def run_poller():
-    from poller import poll_sonarr, poll_radarr
-    from database import Database
+    # One loop for both deploy modes: the systemd safescanarr-poller.service
+    # runs poller.py directly, Docker runs this thread.
+    from poller import run_loop
 
     log.info("Poller thread started")
-    while True:
-        try:
-            cfg = Config()
-            db  = Database(cfg.DB_FILE)
-            log.info("Poller cycle — sonarr_key_set:%s radarr_key_set:%s interval:%ds",
-                     bool(cfg.SONARR_API_KEY), bool(cfg.RADARR_API_KEY),
-                     cfg.POLL_INTERVAL_SECONDS)
-            poll_sonarr(db)
-            poll_radarr(db)
-            log.info("Poller cycle complete — sleeping %ds", cfg.POLL_INTERVAL_SECONDS)
-            time.sleep(cfg.POLL_INTERVAL_SECONDS)
-        except Exception as e:
-            log.error("Poller error: %s\n%s", e, traceback.format_exc())
-            time.sleep(30)
+    run_loop()
 
 
 # Scan hours for each schedule option
@@ -67,11 +53,69 @@ SCHEDULE_HOURS = {
 _scan_lock: "threading.Lock" = threading.Lock()
 _scan_proc = None
 
+# "Once per local slot" (round-3 fix 7 / R11). A slot is (local date, hour).
+# The last SLOT_HISTORY slots a launch SUCCEEDED in are remembered, in
+# memory only, so a clock setback into a slot that already fired (01 → 02
+# → 01) does not fire it again; a slot older than that window is treated
+# as new. Semantics, stated plainly:
+#   * a launch that FAILS (Popen raises, or launches are stopped because a
+#     shutdown is in progress) does not consume the slot: it is retried
+#     every minute for the rest of the hour;
+#   * a busy slot (another full scan, or the previous scheduled scan still
+#     running) is deferred, retried every minute, never carried over;
+#   * DST: a skipped hour has no slot that day; a repeated hour (fallback)
+#     is ONE (date, hour) slot — the scan runs once per repeated wall-clock
+#     slot, not once per clock occurrence;
+#   * the history is not persisted: a restart inside a slot that already
+#     fired may run that slot again (sequentially — the scanner's
+#     full-scan lock still prevents two concurrent library scans);
+#   * a launch that succeeds but then loses the scanner's full-scan lock to
+#     a competing scan skips that run ("another full scan is already
+#     running"); the slot is consumed and not retried;
+#   * a launch is not even attempted while a database restore holds the
+#     admission barrier (the child would exit 6 at once): the slot stays
+#     unconsumed and is retried within the hour. A restore that takes the
+#     barrier in the instants between that probe and the child's own claim
+#     still defers the child (exit 6); that slot is consumed.
+SLOT_HISTORY = 8
+
+
+def _other_scan_running() -> bool:
+    """True while another whole-library scan runs (manual or CLI). The
+    scheduled full scan must not compete with it for the library, so the
+    slot is deferred, not consumed. Single-file queue children and requeues
+    do not count: the scanner's per-file lock already serialises them."""
+    try:
+        from poller import any_scanner_running
+        return any_scanner_running(full_scan_only=True)
+    except Exception:  # pragma: no cover - defensive: never block scheduling
+        return False
+
+
+def _restore_holds_admission(cfg) -> bool:
+    """True while a database restore holds the admission barrier (round-5
+    fix 3). The scheduled child takes the same shared claim as every
+    scanner and would exit 6 at once; probing the barrier first keeps the
+    slot unconsumed so the scan is retried within the hour instead of
+    being lost to a restore. A lock storage that cannot be used counts as
+    'not held' here: the child then reports the real failure (exit 7)."""
+    try:
+        from fileops import admission_shared
+        with admission_shared(cfg.BASE_DIR) as admitted:
+            return not admitted
+    except Exception:  # pragma: no cover - broken lock storage: let the child say so
+        return False
+
 
 def run_midnight_scheduler():
     global _scan_proc
+    from collections import deque
     log.info("Scan scheduler thread started")
-    last_run_hour = -1
+    # Slots a launch already happened in, as full (date, hour) keys — not
+    # the numeric hour alone, which made "00:31 today" and "00:31 tomorrow"
+    # the same slot after a long sleep (round-1 fix 8). Bounded history
+    # (round-3 fix 7): see SLOT_HISTORY above for the exact contract.
+    fired = deque(maxlen=SLOT_HISTORY)
     while True:
         try:
             cfg      = Config()
@@ -81,29 +125,49 @@ def run_midnight_scheduler():
             schedule = cfg.SCAN_SCHEDULE
             hours    = SCHEDULE_HOURS.get(schedule, [0])
             now      = datetime.now()
+            slot     = (now.date(), now.hour)
 
-            if now.hour in hours and now.hour != last_run_hour:
-                # Mark the hour as handled first so a still-running scan cannot
-                # cause a second trigger within the same hour.
-                last_run_hour = now.hour
+            if now.hour in hours and slot not in fired:
                 proc = _scan_proc
-                if proc is not None and proc.poll() is None:
-                    log.info("Scheduled scan skipped — a scan is still running (pid %s)",
-                             proc.pid)
+                # Round-6 fix 4: the running check goes through the poller's
+                # lifecycle owner, never a raw Popen.poll() here — a scheduler
+                # thread reaping a leader between the shutdown's alive-snapshot
+                # and its numeric-group fallback would unpin the pid number.
+                from poller import launcher_running
+                if proc is not None and launcher_running(proc):
+                    log.info("Scheduled scan deferred — the previous scheduled scan "
+                             "is still running (pid %s)", proc.pid)
+                elif _other_scan_running():
+                    log.info("Scheduled scan deferred — another scan is running; "
+                             "retrying within this hour")
+                elif _restore_holds_admission(cfg):
+                    # Round-5 fix 3: the child would only exit 6 (deferred)
+                    # and the slot would be lost; keep it and retry.
+                    log.info("Scheduled scan deferred — a database restore is in progress; "
+                             "retrying within this hour")
                 elif not _scan_lock.acquire(blocking=False):
-                    log.info("Scheduled scan skipped — another trigger is already starting")
+                    log.info("Scheduled scan deferred — another trigger is already starting")
                 else:
                     try:
-                        # Non-blocking: a long scan must not stall this loop.
-                        _scan_proc = subprocess.Popen(
-                            [sys.executable, SCANNER, "--scan"],
-                            stdout=open(cfg.LOG_FILE, "a"),
-                            stderr=subprocess.STDOUT,
-                        )
-                        log.info("=== Scheduled scan started (schedule=%s, hour=%d, pid=%d) ===",
-                                 schedule, now.hour, _scan_proc.pid)
+                        # Tracked launch (round-3 fix 5): registered with the
+                        # poller's shutdown, own session. Non-blocking: a long
+                        # scan must not stall this loop.
+                        from poller import spawn_scanner
+                        new_proc = spawn_scanner(
+                            [sys.executable, SCANNER, "--scan"], cfg.LOG_FILE,
+                            "scheduled full scan")
+                        if new_proc is None:
+                            log.info("Scheduled scan not started — shutdown in progress")
+                        else:
+                            _scan_proc = new_proc
+                            # Consume the slot ONLY after the launch succeeded
+                            # (round-3 fix 7): a failed launch is retried
+                            # next minute within the same hour.
+                            fired.append(slot)
+                            log.info("=== Scheduled scan started (schedule=%s, hour=%d, pid=%d) ===",
+                                     schedule, now.hour, _scan_proc.pid)
                     except Exception as e:
-                        log.error("Could not start scheduled scan: %s", e)
+                        log.error("Could not start scheduled scan: %s — retrying within this hour", e)
                     finally:
                         _scan_lock.release()
 
@@ -134,6 +198,11 @@ if __name__ == "__main__":
     cfg = Config()
     os.makedirs(cfg.BASE_DIR,   exist_ok=True)
     os.makedirs(cfg.OUTPUT_DIR, exist_ok=True)
+
+    # SIGTERM/SIGINT (and interpreter exit) kill and reap the poller's
+    # scanner process groups instead of leaving them orphaned.
+    from poller import install_signal_cleanup
+    install_signal_cleanup()
 
     for target, name in [
         (run_poller,            "poller"),

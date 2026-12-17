@@ -82,7 +82,9 @@ class ScannerResilienceTests(unittest.TestCase):
         original_rename = os.rename
 
         def _rename(src, dst):
-            if str(src) == str(file2):
+            # EXDEV only for the move OUT of the source directory; the
+            # owned-aside capture renames within it (round 7).
+            if str(src) == str(file2) and Path(dst).parent != file2.parent:
                 raise OSError(errno.EXDEV, "cross-device link")
             return original_rename(src, dst)
 
@@ -147,7 +149,7 @@ class ScannerResilienceTests(unittest.TestCase):
         original_rename = os.rename
 
         def _rename(src, dst):
-            if str(src) in (str(file1), str(file2)):
+            if str(src) in (str(file1), str(file2)) and Path(dst).parent != Path(src).parent:
                 raise OSError(errno.EXDEV, "cross-device link")
             return original_rename(src, dst)
 
@@ -179,7 +181,7 @@ class ScannerResilienceTests(unittest.TestCase):
         original_rename = os.rename
 
         def _rename(src, dst):
-            if str(src) == str(video):
+            if str(src) == str(video) and Path(dst).parent != video.parent:
                 raise OSError(errno.EXDEV, "cross-device link")
             return original_rename(src, dst)
 

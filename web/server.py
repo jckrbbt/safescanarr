@@ -34,6 +34,7 @@ Set ``SS_COOKIE_SECURE=1`` behind HTTPS to mark the cookie Secure.
 import datetime
 import hashlib
 import hmac
+import contextlib
 import json
 import logging
 import os
@@ -41,7 +42,6 @@ import secrets
 import shutil
 import sqlite3
 import stat
-import subprocess
 import sys
 import tempfile
 import threading
@@ -63,19 +63,110 @@ _APP_DIR = Path(__file__).resolve().parent.parent
 if str(_APP_DIR) not in sys.path:
     sys.path.insert(0, str(_APP_DIR))
 
-import arr
 import config as config_module
 import config_lock
 import webhook
 from web import auth
 from config import Config
 from database import Database
-from fileops import COPIED_SOURCE_KEPT, MOVED, relocate, looks_deletable
+from fileops import (COPIED_SOURCE_KEPT, MOVED, looks_deletable,
+                     held_scan_locks, file_lock_name, scan_lock,
+                     admission_shared, admission_exclusive)
 from pathutil import is_within, resolve_sheet
 
 log = logging.getLogger(__name__)
 app = Flask(__name__, template_folder="templates", static_folder="static")
 SCANNER = str(_APP_DIR / "scanner.py")
+
+# ── Admission barrier (round-4 fixes 1 and 2) ────────────────────
+# The web process is a scan-affecting writer too. Every operator action that
+# moves or deletes media, rewrites a row a scanner owns, removes missing
+# rows or launches a scanner takes the SHARED claim of
+# BASE_DIR/scan-locks/admission.lock for the duration of its work, so a
+# restore (which takes the EXCLUSIVE claim, waiting a bounded time for the
+# shared claims to drain) never publishes over it. The sheet actions ALSO
+# take the per-path scan lock — the very lock a scanner holds from its final
+# verification (row revision + on-disk fingerprint) to its file operation —
+# so an operator's verdict can never land between the two: it either lands
+# before the verification (the revision moved, the scanner does nothing to
+# the file) or waits until the action is over and is applied to its result.
+# Each wait is bounded; a refusal is a 409 with the reason, never a hang.
+RESTORE_ADMISSION_WAIT_SECONDS = 30.0     # restore: wait for scanners to drain
+RESTORE_RETRY_PAUSE_SECONDS   = 120       # advisory dispatcher pause after a refused restore
+OPERATOR_LOCK_WAIT_SECONDS = 5.0          # sheet actions: wait for a scan of the file
+
+
+class _Refused(Exception):
+    """A request refused with a message and an HTTP status (409/503)."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status, self.message = status, message
+
+
+def _refusal(e: OSError, what: str) -> _Refused:
+    name = __import__("errno").errorcode.get(e.errno or 0, str(e.errno))
+    return _Refused(503, f"{what}: the scan lock storage under BASE_DIR is unusable "
+                         f"(errno {name}: {e.strerror}); BASE_DIR must be on a local "
+                         f"flock-capable filesystem")
+
+
+@contextlib.contextmanager
+def _operator_claim(cfg, path: "str | None" = None):
+    """Shared admission claim (and, with *path*, the per-path scan lock) for
+    one operator action. Refuses with 409 while a restore holds the
+    exclusive claim or a scan holds the file for longer than the bounded
+    wait, 503 when the lock storage is broken."""
+    with contextlib.ExitStack() as stack:
+        try:
+            admitted = stack.enter_context(admission_shared(cfg.BASE_DIR))
+        except OSError as e:
+            raise _refusal(e, "admission") from e
+        if not admitted:
+            raise _Refused(409, "a database restore is in progress; retry once it finishes")
+        if path is not None:
+            try:
+                held = stack.enter_context(
+                    scan_lock(cfg.BASE_DIR, file_lock_name(path), OPERATOR_LOCK_WAIT_SECONDS))
+            except OSError as e:
+                raise _refusal(e, path) from e
+            if not held:
+                raise _Refused(409, "a scan of this file is running; retry in a moment")
+        yield
+
+
+@contextlib.contextmanager
+def _decision_lock(cfg, path: str):
+    """The per-path lock part of an operator decision (round-6 fix 2),
+    taken after the decision was recorded under the admission claim:
+    yields True when held, False when a scan still holds the file after
+    the bounded wait — the decision is then QUEUED (HTTP 200), never
+    refused, and the scan applies it when it finishes. Raises OSError
+    only on a broken lock storage."""
+    with scan_lock(cfg.BASE_DIR, file_lock_name(path), OPERATOR_LOCK_WAIT_SECONDS) as held:
+        yield held
+
+
+def _delivered_or_settled(db, cfg, source: str, path: str, verb: str) -> dict:
+    """Deliver the PENDING operator intent on *path* under the per-path lock
+    (round-8 fix 2: bound to its exact verb/revision/version — never this
+    request's verb plus a freshly re-read revision). When nothing is
+    pending because a scan already delivered this very decision while the
+    route waited for the lock, the row's settled state is reported as the
+    result (the route "found nothing left to do" — round 6); when the row
+    settled on ANOTHER decision, that is what the caller sees in
+    ``decision`` and reports as superseded."""
+    import scanner
+    applied = scanner._deliver_recorded_decision(db, cfg, source, path)
+    if applied is not None:
+        return applied
+    row = db.get_file(path)
+    state = row["review_state"] if row is not None else None
+    settled = (state == verb and (row is None or row["application"] in (None, "applied")))
+    return {"ok": settled, "completed": settled, "decision": state if settled else (state or None),
+            "message": None if settled else f"no {verb} decision is pending on record",
+            "warnings": [], "reports": [], "restored_to": None, "quarantine_path":
+            (row["quarantine_path"] if row is not None and settled else None)}
 
 # ── Upload / archive limits ───────────────────────────────────────
 MAX_UPLOAD_BYTES      = 512 * 1024 * 1024        # request body cap
@@ -876,7 +967,16 @@ def api_sheets():
     sheets     = []
 
     with db_lease() as db:
-        rows = db.list_files(review_state=state)
+        if state == "missing":
+            rows = db.list_missing_files()       # orphaned records (file gone)
+        else:
+            rows = db.list_files(review_state=state)
+        # The newest recorded error per path (round-7 fix 2): a decision that
+        # could not be delivered is on the row as a notice, not only in the
+        # log — shown while it is newer than the row's last state change.
+        latest_errors = {e["path"]: (e["message"], e["recorded_at"]) for e in db._con.execute(
+            "SELECT path, message, recorded_at FROM errors WHERE id IN "
+            "(SELECT MAX(id) FROM errors GROUP BY path)")}
     for row in rows:
         stem = Path(row["path"]).stem
         if search and search not in stem.lower() and search not in row["path"].lower():
@@ -885,9 +985,12 @@ def api_sheets():
         if source and row_source != source:
             continue
         sheet_file = resolve_sheet(output_dir, row["path"])
+        last_error = latest_errors.get(row["path"])
+        if last_error and (row["state_updated_at"] or "") >= last_error[1]:
+            last_error = None            # an older error: the state moved on since
         sheets.append({
             "stem":            stem,
-            "filename":        sheet_file.name,
+            "filename":       sheet_file.name,
             "has_sheet":       sheet_file.exists(),
             "source_path":     row["path"],
             "review_state":    row["review_state"],
@@ -898,8 +1001,18 @@ def api_sheets():
             "state_updated_at": row["state_updated_at"],
             "updated_at":      row["updated_at"],
             "size":            row["size"],
+            "revision":       row["revision"] if "revision" in row.keys() else None,
+            "incarnation":    row["incarnation"] if "incarnation" in row.keys() else None,
             "state_source":    row["state_source"] if "state_source" in row.keys() else None,
             "source_retained": row["source_retained"] if "source_retained" in row.keys() else False,
+            "last_error":      last_error[0] if last_error else None,
+            # Round 8: a quarantine copy an approval marked redundant (kept);
+            # the application status of the operator's recorded decision
+            # ('pending' / 'failed' with its reason are surfaced, never
+            # shown as if completed).
+            "redundant_copy":  row["redundant_copy"] if "redundant_copy" in row.keys() else None,
+            "application":     row["application"] if "application" in row.keys() else None,
+            "application_reason": row["application_reason"] if "application_reason" in row.keys() else None,
         })
 
     return jsonify(sheets)
@@ -913,7 +1026,28 @@ def api_sheet_image(filename):
 # ── Sheet actions ─────────────────────────────────────────────────
 @app.route("/api/sheets/approve", methods=["POST"])
 def api_approve():
-    """Approve one or more sheets."""
+    """Approve one or more sheets (round-6 fix 2). The DECISION is recorded
+    in the database at once (an INTENT: revision bump, state_source='user',
+    application='pending' — round-8 fix 2) under the shared admission
+    claim; then the per-path lock is tried with a bounded wait. While a
+    scan holds the file the response is 200 with applied:false,
+    reason:'scan in progress', queued:true — never a 409 — and the scan,
+    seeing the revision move, applies the decision itself when it
+    finishes. Under the lock the route delivers whatever intent is PENDING
+    on the row — bound to its exact revision and version, never its own
+    verb plus a freshly re-read revision (round-8 fix 2). An approval
+    restores the quarantined media to the ORIGINAL path, or to ``name
+    (restored).ext`` when a new arrival occupies it (the actual path is
+    reported); a source-retained copy is NEVER deleted: with the media in
+    place verified to be the same version it is marked REDUNDANT and kept
+    (``redundant`` in the response, "redundant copy kept at <path>" in the
+    UI, removable only by the explicit remove-redundant-copy action). The
+    row the action works on is re-read by its EXACT path, never the latest
+    row of a repeated stem. Approving an item that was rejected and deleted
+    meanwhile is refused: there is nothing left to approve. A decision that
+    was carried out but whose completion was declined (a newer decision is
+    on record) is reported under ``unapplied`` with its reason — never
+    acknowledged as approved."""
     data  = request.get_json() or {}
     stems = data.get("stems", [])
     if not stems:
@@ -921,57 +1055,113 @@ def api_approve():
         if stem:
             stems = [stem]
 
-    done = []
-    failed = []
+    cfg = Config()
+    done, queued, failed, unapplied, restored, redundant, warnings = [], [], [], [], [], [], []
     with db_lease() as db:
+        import scanner
         for stem in stems:
             row = db.find_file_by_stem(stem)
             if not row:
                 failed.append((stem, "not found"))
                 continue
-            # If currently quarantined, move video back
-            if row["review_state"] == "quarantined" and row["quarantine_path"]:
-                q_path = Path(row["quarantine_path"])
-                orig   = Path(row["path"])
-                source_retained = ("source_retained" in row.keys() and bool(row["source_retained"]))
-                if source_retained and q_path.exists():
-                    # Source was never removed; just delete the quarantine copy.
+            path = row["path"]
+            if row["review_state"] == "rejected" and not row["quarantine_path"] \
+                    and not Path(path).exists():
+                failed.append((stem, "already rejected and deleted; nothing to approve"))
+                continue
+            applied = None
+            try:
+                with _operator_claim(cfg):                 # admission (restore → 409)
+                    # The intent is recorded IMMEDIATELY, before the lock —
+                    # carrying the row's quarantine metadata: clearing it here
+                    # would lose the copy's location before the action runs.
+                    db.set_review_state(path, "approved", source="user",
+                                        quarantine_path=row["quarantine_path"])
                     try:
-                        if q_path.stat().st_size != orig.stat().st_size:
-                            failed.append((stem, "quarantine copy size mismatch"))
-                            continue
-                        q_path.unlink()
-                        log.info("Approved source-retained item; removed quarantine copy: %s", q_path)
+                        with _decision_lock(cfg, path) as held:
+                            if not held:
+                                queued.append(stem)
+                                continue
+                            # The PENDING intent on the exact locked path —
+                            # verb, revision and version as recorded (round-8
+                            # fix 2) — is what gets delivered, never the
+                            # verb this request came with.
+                            applied = _delivered_or_settled(db, cfg, "approve", path, "approved")
                     except OSError as e:
-                        failed.append((stem, f"could not remove quarantine copy: {e.strerror}"))
-                        continue
-                    db.set_review_state(row["path"], "approved", quarantine_path=None,
-                                        source_retained=False)
-                elif q_path.exists():
-                    try:
-                        relocate(q_path, orig, verify=True)
-                        log.info("Restored from quarantine: %s", orig)
-                    except OSError as e:
-                        errno_name = __import__("errno").errorcode.get(e.errno, "EUNKNOWN")
-                        failed.append((stem, f"Could not restore {stem}: {errno_name}"))
-                        continue
-                db.set_review_state(row["path"], "approved")
-            else:
-                db.set_review_state(row["path"], "approved")
+                        raise _refusal(e, path) from e
+            except _Refused as e:
+                failed.append((stem, e.message))
+                continue
+            if applied.get("decision") != "approved":
+                failed.append((stem, (f"superseded by a newer {applied.get('decision')} decision "
+                                      "on record" if applied.get("decision") else
+                                      "no approval is pending on record")))
+                continue
+            if not applied.get("ok"):
+                failed.append((stem, applied.get("message") or "could not approve"))
+                continue
+            warnings.extend(applied.get("warnings") or [])
+            if not applied.get("completed"):
+                unapplied.append((stem, (applied.get("warnings") or ["the row changed while the "
+                                                                      "decision was carried out"])[0]))
+                continue
             done.append(stem)
-    if failed:
-        return jsonify({"status": "error", "approved": done,
-                        "failed": [f for f in failed]}), 409
-    return jsonify({"status": "ok", "approved": done})
+            if applied.get("restored_to"):
+                restored.append({"stem": stem, "restored_to": applied["restored_to"]})
+                db.record_error(path, f"approved media restored to {applied['restored_to']}: "
+                                      "the original path is occupied by a newer file")
+                log.info("Approved media restored to %s: the original path %s is "
+                         "occupied by a newer file", applied["restored_to"], path)
+            if applied.get("redundant_copy"):
+                redundant.append({"stem": stem, "path": applied["redundant_copy"]})
+    body = {"status": "ok" if not failed and not unapplied else "error", "approved": done,
+            "queued": queued, "applied": not queued and not unapplied,
+            "failed": [f for f in failed]}
+    if unapplied:
+        # Carried out as far as the filesystem is concerned, but NOT
+        # recorded as completed: a newer decision is on record (round-8
+        # fix 2). Surfaced as such, never as approved.
+        body["unapplied"] = [u for u in unapplied]
+    if restored:
+        body["restored"] = restored
+    if redundant:
+        body["redundant"] = redundant
+    if warnings:
+        # A decision carried out with a caveat (e.g. its completion could not
+        # be recorded because the row changed meanwhile, or a redundant copy
+        # was kept) is surfaced, not only logged (round-7 fix 2).
+        body["warnings"] = warnings
+    if queued:
+        body["reason"] = "scan in progress"
+        log.info("Approve of %s recorded; a scan of the file is still running and "
+                 "applies it when it finishes", ", ".join(queued))
+    if failed or unapplied:
+        return jsonify(body), 409
+    return jsonify(body)
 
 
 @app.route("/api/sheets/reject", methods=["POST"])
 def api_reject():
-    """Reject one or more sheets.
+    """Reject one or more sheets (round-6 fix 2): the decision — an INTENT
+    (round-8 fix 2: recorded with its revision and version fingerprint,
+    application='pending') — is recorded at once, the per-path lock is
+    then tried with a bounded wait, and while a scan holds the file the
+    response is 200 applied:false queued:true — the scan applies the
+    decision when it finishes. Under the lock the PENDING intent on the
+    exact locked path is delivered as recorded, never this request's verb
+    plus a freshly re-read revision; a decision carried out but not
+    recorded as completed (a newer decision is on record) is reported
+    under ``unapplied``, never acknowledged as done.
 
     Safe by default: the video is *moved to quarantine*. Permanent deletion
     (plus the arr blocklist/re-search flow) only happens when the config flag
-    ``delete_on_reject`` is explicitly enabled.
+    ``delete_on_reject`` is explicitly enabled — and this operator endpoint
+    is one of the two places that hold the ``allow_delete`` authorization
+    for it (round-5 fix 1); the deletion goes through the scanner's action
+    layer, bound to the analyzed version: a file that is no longer the row's
+    analyzed bytes (replaced since the scan, or a legacy row without a scan
+    hash) is quarantined instead of deleted, and an approval recorded after
+    the capture and before the unlink cancels the deletion (round-8 fix 2).
     """
     data  = request.get_json() or {}
     stems = data.get("stems", [])
@@ -980,154 +1170,251 @@ def api_reject():
         if stem:
             stems = [stem]
 
-    done = []
-    failed = []
+    done, queued, failed, unapplied = [], [], [], []
     all_reports = []
     warnings = []
     with db_lease() as db:
         cfg = Config()
+        import scanner
         for stem in stems:
             row = db.find_file_by_stem(stem)
             if not row:
                 failed.append((stem, "not found"))
                 continue
-
-            source_path = row["path"]
-            video_path  = Path(row["quarantine_path"] or row["path"])
-
+            path = row["path"]
+            # Without delete_on_reject a rejection is carried out as a
+            # quarantine move and the state is 'quarantined' (the Rejected
+            # tab is for deleted items) — the recorded decision carries the
+            # state the action will land in either way.
+            decision = "rejected" if cfg.DELETE_ON_REJECT else "quarantined"
+            applied = None
             try:
-                if cfg.DELETE_ON_REJECT:
-                    deleted = False
-                    if video_path.exists():
-                        try:
-                            video_path.unlink()
-                            deleted = True
-                            log.warning("Rejected (deleted): %s", video_path)
-                        except OSError as e:
-                            from fileops import RETAIN_ERRNOS
-                            if e.errno not in RETAIN_ERRNOS:
-                                raise
-                            log.warning("Reject delete failed for %s, copying to quarantine: %s",
-                                        source_path, e)
-                    if deleted or not video_path.exists():
-                        reports = []
-                        if cfg.ARR_BLOCKLIST_ON_REJECT or cfg.ARR_SEARCH_AFTER_REJECT:
-                            reports = arr.reject_in_arr(source_path, cfg, delete_file_in_arr=True)
-                        if reports:
-                            db.set_arr_result(source_path, reports)
-                            all_reports.extend(reports)
-                            for r in reports:
-                                if r.get("blocklisted") is False:
-                                    service = r.get("service", "arr").capitalize()
-                                    warnings.append(f"{service} blocklist failed: {r.get('reason') or 'unknown'}")
-                        db.set_review_state(source_path, "rejected")
-                        done.append(stem)
-                        continue
-                    # Could not delete source: fall through to a quarantine copy.
-                    q_dir = Path(cfg.QUARANTINE_DIR)
-                    q_path, outcome = relocate(video_path, q_dir / video_path.name, verify=True)
-                    source_retained = outcome == COPIED_SOURCE_KEPT
-                    log.warning("Rejected (quarantined, source retained): %s -> %s",
-                                source_path, q_path)
-                    db.set_review_state(source_path, "quarantined",
-                                        quarantine_path=str(q_path),
-                                        source_retained=source_retained)
-                else:
-                    if row["review_state"] == "quarantined" and row["quarantine_path"]:
-                        q_path = Path(row["quarantine_path"])   # already quarantined
-                        db.set_review_state(source_path, "quarantined",
-                                            quarantine_path=str(q_path))
-                    elif video_path.exists():
-                        q_dir = Path(cfg.QUARANTINE_DIR)
-                        q_path, outcome = relocate(video_path, q_dir / video_path.name, verify=True)
-                        source_retained = outcome == COPIED_SOURCE_KEPT
-                        if source_retained:
-                            log.warning("Rejected (quarantined, source retained): %s -> %s",
-                                        source_path, q_path)
-                        else:
-                            log.warning("Rejected (quarantined, delete_on_reject=false): %s -> %s",
-                                        source_path, q_path)
-                        db.set_review_state(source_path, "quarantined",
-                                            quarantine_path=str(q_path),
-                                            source_retained=source_retained)
-                    else:
-                        q_path = Path(row["quarantine_path"]) if row["quarantine_path"] else None
-                        db.set_review_state(source_path, "quarantined",
-                                            quarantine_path=str(q_path) if q_path else None)
-            except OSError as e:
-                errno_name = __import__("errno").errorcode.get(e.errno, "EUNKNOWN")
-                failed.append((stem, f"Could not process {stem}: {errno_name}"))
+                with _operator_claim(cfg):                 # admission (restore → 409)
+                    # The intent is recorded IMMEDIATELY, before the lock —
+                    # carrying the row's quarantine metadata (see approve).
+                    db.set_review_state(path, decision, source="user",
+                                        quarantine_path=row["quarantine_path"])
+                    try:
+                        with _decision_lock(cfg, path) as held:
+                            if not held:
+                                queued.append(stem)
+                                continue
+                            # The PENDING intent on the exact locked path —
+                            # verb, revision and version as recorded (round-8
+                            # fix 2) — is delivered, never this request's
+                            # verb plus a freshly re-read revision.
+                            applied = _delivered_or_settled(db, cfg, "reject", path, decision)
+                    except OSError as e:
+                        raise _refusal(e, path) from e
+            except _Refused as e:
+                failed.append((stem, e.message))
                 continue
-
+            if applied.get("decision") != decision:
+                failed.append((stem, f"superseded by a newer {applied.get('decision')} decision "
+                                     "on record" if applied.get("decision") else
+                                     "no decision is pending on record"))
+                continue
+            warnings.extend(applied.get("warnings") or [])
+            if not applied.get("ok"):
+                failed.append((stem, applied.get("message") or "could not reject"))
+                continue
+            if not applied.get("completed"):
+                unapplied.append((stem, (applied.get("warnings") or ["the row changed while the "
+                                                                      "decision was carried out"])[0]))
+                continue
+            all_reports.extend(applied.get("reports") or [])
             done.append(stem)
     response = {
-        "status": "ok",
+        "status": "ok" if not failed and not unapplied else "error",
         "rejected": done,
+        "queued": queued, "applied": not queued and not unapplied,
         "mode": "delete" if Config().DELETE_ON_REJECT else "quarantine",
     }
+    if unapplied:
+        response["unapplied"] = [u for u in unapplied]
+    if queued:
+        response["reason"] = "scan in progress"
+        log.info("Reject of %s recorded; a scan of the file is still running and "
+                 "applies it when it finishes", ", ".join(queued))
     if all_reports:
         response["arr"] = all_reports
     if warnings:
         response["warnings"] = warnings
     if failed:
-        return jsonify({"status": "error", "rejected": done,
-                        "failed": [f for f in failed],
-                        "arr": all_reports,
-                        "warnings": warnings}), 409
+        response["failed"] = [f for f in failed]
+    if failed or unapplied:
+        return jsonify(response), 409
     return jsonify(response)
 
 
 @app.route("/api/sheets/quarantine", methods=["POST"])
 def api_quarantine():
-    """Manually quarantine a pending item."""
+    """Manually quarantine a pending item. Round-6 fix 2: the decision — an
+    INTENT (round-8 fix 2) — is recorded at once and the per-path lock is
+    tried with a bounded wait; a scan holding the file gets 200
+    applied:false queued:true and the scan applies the decision when it
+    finishes. Under the lock the PENDING intent on the exact locked path is
+    delivered as recorded; a decision not recorded as completed is
+    reported as such (409), never acknowledged as done."""
     stem = (request.get_json() or {}).get("stem", "")
     cfg  = Config()
-    # ONE lease spans the whole read-relocate-write sequence: a concurrent
+    # ONE lease spans the whole read-record-apply sequence: a concurrent
     # restore publication drains leased writers, so it can neither retire
     # this connection between the file move and the set_review_state()
     # that records where the file went, nor publish between the read and
-    # the move.
+    # the move. The per-path scan lock serialises it with a scanner's own
+    # action on the same file (round-4 fix 1).
     with db_lease() as db:
         row = db.find_file_by_stem(stem)
         if not row:
             return jsonify({"status": "error", "message": "Not found"}), 404
-
-        video_path = Path(row["path"])
-        if not video_path.exists():
+        path = row["path"]
+        if not Path(path).exists() and not row["quarantine_path"]:
             return jsonify({"status": "error", "message": "Source file not found"}), 404
-
+        import scanner
         try:
-            q_dir  = Path(cfg.QUARANTINE_DIR)
-            q_path, outcome = relocate(video_path, q_dir / video_path.name, verify=True)
-            source_retained = outcome == COPIED_SOURCE_KEPT
-            db.set_review_state(row["path"], "quarantined", quarantine_path=str(q_path),
-                                source_retained=source_retained)
-            return jsonify({"status": "ok", "quarantine_path": str(q_path)})
-        except OSError as e:
-            errno_name = __import__("errno").errorcode.get(e.errno, "EUNKNOWN")
-            log.warning("Manual quarantine failed for %s: %s", stem, e)
-            return jsonify({"status": "error", "message": f"Could not quarantine {stem}: {errno_name}"}), 409
+            with _operator_claim(cfg):                 # admission (restore → 409)
+                db.set_review_state(path, "quarantined", source="user",
+                                    quarantine_path=row["quarantine_path"])
+                try:
+                    with _decision_lock(cfg, path) as held:
+                        if not held:
+                            log.info("Quarantine of %s recorded; a scan of the file is "
+                                    "still running and applies it when it finishes", path)
+                            return jsonify({"status": "ok", "applied": False,
+                                            "queued": True, "reason": "scan in progress"})
+                        applied = _delivered_or_settled(db, cfg, "quarantine", path, "quarantined")
+                except OSError as e:
+                    raise _refusal(e, path) from e
+        except _Refused as e:
+            return jsonify({"status": "error", "message": e.message}), e.status
+        if applied.get("decision") != "quarantined":
+            return jsonify({"status": "error",
+                            "message": f"Could not quarantine {stem}: superseded by a newer "
+                                       f"{applied.get('decision')} decision on record"
+                                       if applied.get("decision") else
+                                       f"Could not quarantine {stem}: no decision is pending"}), 409
+        if not applied.get("ok"):
+            return jsonify({"status": "error",
+                            "message": f"Could not quarantine {stem}: {applied.get('message')}"}), 409
+        if not applied.get("completed"):
+            return jsonify({"status": "error", "applied": False, "unapplied": True,
+                            "message": f"Quarantine of {stem} was carried out but not recorded "
+                                       f"as completed: "
+                                       + (applied.get("warnings") or ["the row changed"])[0],
+                            "quarantine_path": applied.get("quarantine_path"),
+                            "warnings": applied.get("warnings") or []}), 409
+        return jsonify({"status": "ok", "quarantine_path": applied.get("quarantine_path")})
+
+
+@app.route("/api/sheets/remove-redundant-copy", methods=["POST"])
+def api_remove_redundant_copy():
+    """Remove the quarantine copy an approval marked REDUNDANT (round-8 fix
+    1) — the explicit operator action behind "redundant copy kept at
+    <path>". Under the shared admission claim and the per-path lock, the
+    media in place is verified again — the exact analyzed version, through
+    one descriptor held until the copy is gone — right before the copy is
+    removed through the owned-aside delete. A source that is not the
+    analyzed version, or a copy that is not, keeps everything and says
+    why (409)."""
+    data = request.get_json(silent=True) or {}
+    stems = data.get("stems") or ([data["stem"]] if data.get("stem") else [])
+    if not isinstance(stems, list) or not stems or not all(isinstance(s, str) for s in stems):
+        return jsonify({"status": "error", "message": "stem or stems (text) required"}), 400
+    cfg = Config()
+    removed, failed = [], []
+    with db_lease() as db:
+        import scanner
+        for stem in stems:
+            row = db.find_file_by_stem(stem)
+            if not row:
+                failed.append((stem, "not found"))
+                continue
+            path = row["path"]
+            try:
+                with _operator_claim(cfg, path):
+                    result = scanner.remove_redundant_copy(db, path)
+            except _Refused as e:
+                failed.append((stem, e.message))
+                continue
+            if not result.get("ok"):
+                failed.append((stem, result.get("message") or "the copy was kept"))
+                continue
+            if result.get("removed"):
+                removed.append({"stem": stem, "path": row["redundant_copy"]})
+    body = {"status": "ok" if not failed else "error", "removed": removed}
+    if failed:
+        body["failed"] = [f for f in failed]
+        return jsonify(body), 409
+    return jsonify(body)
 
 
 @app.route("/api/sheets/requeue", methods=["POST"])
 def api_requeue():
-    """Re-process a file — regenerate sheet and re-run analysis."""
+    """Re-process a file — regenerate the sheet and re-run the analysis.
+
+    Round-6 fix 5: the SHARED ADMISSION CLAIM is taken before any database
+    or source lookup — a restore in progress answers an explicit
+    ``deferred`` (409) instead of a 409/404 the operator cannot tell apart
+    from a missing record, and nothing is read while the restore holds the
+    barrier. The child's exit 5/6 (busy/deferred after the launch, when a
+    competing claim won the race) is a documented follow-up limit of the
+    one-shot launch, distinct from a restore in progress at REQUEST time:
+    nothing is retried automatically for a non-queue launch.
+
+    The row STAYS (round-5b fix 4). It used to be deleted before the
+    launch so the child would scan the file "as new" — which also meant a
+    refused launch (shutdown, 503) reported its refusal after deleting it,
+    and any surviving row made the requeue a silent no-op (the child skips
+    an unchanged row that carries a user verdict). The child now runs with
+    ``--force-requeue``: it re-analyses even such a row, keeping the
+    operator's verdict for the same bytes, so an explicit requeue always
+    analyses, and a launch that is refused or fails leaves the record
+    exactly as it was.
+
+    The child is launched through the poller's tracked launcher (round-3
+    fix 5): its own session, registered for the SIGTERM shutdown, and
+    refused (503) while a shutdown is in progress."""
     stem = (request.get_json() or {}).get("stem", "")
     cfg  = Config()
-    with db_lease() as db:
-        row = db.find_file_by_stem(stem)
-
-    path = row["path"] if row else None
-    if not path or not Path(path).exists():
-        return jsonify({"status": "error", "message": "Source file not found"}), 404
-
-    with db_lease() as db:
-        db.delete_file(path)
-    subprocess.Popen(
-        [sys.executable, SCANNER, "--file", path, "--source", "requeue"],
-        stdout=open(cfg.LOG_FILE, "a"),
-        stderr=subprocess.STDOUT,
-    )
+    from poller import admitting, spawn_scanner
+    if not admitting():
+        return jsonify({"status": "error",
+                        "message": "Scans are stopping (shutdown in progress); try again after restart"}), 503
+    try:
+        with _operator_claim(cfg):                 # admission BEFORE any DB/path access
+            with db_lease() as db:
+                row = db.find_file_by_stem(stem)
+            path = row["path"] if row else None
+            if not path:
+                return jsonify({"status": "error", "message": "No record for this stem"}), 404
+            if not Path(path).exists():
+                return jsonify({"status": "error", "message": "Source file not found"}), 404
+            try:
+                with _decision_lock(cfg, path) as held:
+                    if not held:
+                        return jsonify({"status": "error",
+                                        "message": "a scan of this file is running; "
+                                                   "retry in a moment"}), 409
+                    try:
+                        proc = spawn_scanner(
+                            [sys.executable, SCANNER, "--file", path, "--source", "requeue",
+                             "--force-requeue"],
+                            cfg.LOG_FILE, "requeue of " + path)
+                    except OSError as e:
+                        log.error("Requeue of %s could not be launched (row kept): %s", path, e)
+                        return jsonify({"status": "error", "message": f"Could not launch scanner: {e}"}), 500
+            except OSError as e:
+                raise _refusal(e, path) from e
+    except _Refused as e:
+        if "restore" in e.message:
+            return jsonify({"status": "deferred",
+                            "message": "deferred: a database restore is in progress; "
+                                       "requeue again once it finishes"}), 409
+        return jsonify({"status": "error", "message": e.message}), e.status
+    if proc is None:
+        return jsonify({"status": "error",
+                        "message": "Scans are stopping (shutdown in progress); try again after restart"}), 503
     return jsonify({"status": "ok"})
 
 
@@ -1329,10 +1616,95 @@ def api_test_webhook():
 
 @app.route("/api/db/clean", methods=["POST"])
 def api_db_clean():
+    """Clean Database — the same protection as the purge (round-2 fix 1):
+    only records confirmed missing for at least 7 days under a trusted watch
+    root that carries the operator sentinel file on its own mount (round-4
+    fix 3, round-5 fix 4) are removed; everything else is kept and counted as
+    refused. Under the
+    shared admission claim: refused (409) while a restore holds the
+    exclusive one."""
     cfg = Config()
-    with db_lease() as db:
-        result = db.clean_missing_files(cfg.WATCH_FOLDERS, output_dir=cfg.OUTPUT_DIR)
-    return jsonify({"status": "ok", "removed": result["records"], "sheets": result["sheets"]})
+    try:
+        with _operator_claim(cfg):
+            with db_lease() as db:
+                result = db.clean_missing_files(cfg.WATCH_FOLDERS, output_dir=cfg.OUTPUT_DIR,
+                                                lock_base=cfg.BASE_DIR)
+    except _Refused as e:
+        return jsonify({"status": "error", "message": e.message}), e.status
+    log.info("Clean Database: removed %d record(s) and %d sheet(s); kept %d "
+             "(not confirmed missing long enough, or not confirmable now)",
+             result["records"], result["sheets"], result["refused"])
+    return jsonify({"status": "ok", "removed": result["records"],
+                    "sheets": result["sheets"], "refused": result["refused"]})
+
+
+@app.route("/api/missing/purge", methods=["POST"])
+def api_missing_purge():
+    """Delete the records labelled status='missing' (v1.0.12) and their
+    owned contact sheets. This explicit operator action (or Clean Database,
+    which applies the same rules) is the ONLY path that removes orphaned
+    rows; nothing purges them automatically.
+
+    Safety (round-1 fix 1, fail closed in round-2 fix 1, sentinel in
+    round-4 fix 3): a row is removed only when it has been missing for at
+    least 7 days, its file is a fresh ENOENT, its watch root's identity is
+    trusted right now AND that root contains the operator-created
+    `.safescanarr-root` sentinel file on its own mount, with the mount
+    backing the record's path unchanged since the label and the root's own
+    (round-4 fix 3, round-5 fix 4, round-6 fix 3); each removal runs under
+    the per-path scan lock with the eligibility rechecked there.
+
+    Round-6 fix 6: the request must carry the exact rows the operator
+    confirmed — [{path, revision}] from the missing list they saw. The
+    server removes only those: anything not confirmed, or at another
+    revision than confirmed (a row that changed after the operator saw it),
+    is skipped with a reason. Under the shared admission claim: refused
+    (409) while a restore holds the exclusive one.
+
+    Round-7 fix 6: the confirmation also carries each row's INCARNATION (a
+    random identity created on insert and never reused), so it can only
+    ever match the insertion the operator saw — never a different record
+    that later re-occupied the same path at a recycled revision. Types are
+    validated without coercion: a malformed row rejects the request.
+    """
+    cfg = Config()
+    data = request.get_json(silent=True) or {}
+    rows = data.get("rows") if isinstance(data, dict) else None
+    confirmed = {}
+    if isinstance(rows, list):
+        for item in rows:
+            if not isinstance(item, dict):
+                return jsonify({"status": "error",
+                                "message": "malformed confirmed row: expected an object with "
+                                           "path (text), revision (integer) and incarnation (text)"}), 400
+            path, revision, incarnation = item.get("path"), item.get("revision"), item.get("incarnation")
+            if (not isinstance(path, str) or not path
+                    or isinstance(revision, bool) or not isinstance(revision, int)
+                    or not isinstance(incarnation, str) or not incarnation):
+                return jsonify({"status": "error",
+                                "message": "malformed confirmed row: path must be text, revision "
+                                           "an integer and incarnation text (exactly as the missing "
+                                           "list served them)"}), 400
+            confirmed[path] = (revision, incarnation)
+    if not confirmed:
+        return jsonify({"status": "error",
+                        "message": "the purge needs the confirmed rows (path + revision + "
+                                   "incarnation) from the missing list you saw"}), 400
+    try:
+        with _operator_claim(cfg):
+            with db_lease() as db:
+                result = db.purge_missing_files(cfg.WATCH_FOLDERS, output_dir=cfg.OUTPUT_DIR,
+                                                lock_base=cfg.BASE_DIR,
+                                                confirmed=confirmed)
+    except _Refused as e:
+        return jsonify({"status": "error", "message": e.message}), e.status
+    removed, refused = result["removed"], result["refused"]
+    log.info("Purged %d missing record(s) and %d contact sheet(s); %d record(s) kept: %s",
+             len(removed), result["sheets"], len(refused),
+             "; ".join(f"{os.path.basename(p)} ({r})" for p, r in refused) or "-")
+    return jsonify({"status": "ok", "removed": len(removed), "sheets": result["sheets"],
+                    "skipped": len(refused),
+                    "refused": [{"path": p, "reason": r} for p, r in refused]})
 
 
 # ── Backup / restore ──────────────────────────────────────────────
@@ -1400,7 +1772,6 @@ def api_backup_vcs():
 
 @app.route("/api/backup/restore/db", methods=["POST"])
 def api_restore_db():
-    global _publishing  # module-shared admission state, not a local
     """Replace the SQLite database with an uploaded file. Refuses while a scan is running.
 
     The uploaded file's schema is discarded entirely: no uploaded executable
@@ -1426,23 +1797,168 @@ def api_restore_db():
     database untouched and usable, including its committed WAL data. Each
     request stages into its own private file; one restore can never touch
     another's staging or cleanup.
+
+    Admission (round-4 fix 2, replacing the round-2 marker ordering): the
+    restore first takes the EXCLUSIVE claim of the admission lock
+    (``BASE_DIR/scan-locks/admission.lock``), waiting a bounded time for
+    the SHARED claims held by every scanner (queue child, CLI,
+    scheduled/manual/requeue) and every scan-affecting writer to drain, and
+    holds it from before the preflight through publication and handle
+    turnover. A scanner that starts meanwhile cannot get its shared claim
+    and exits 6 (deferred); one that is mid-work keeps the restore out
+    (409 after the wait). The ``restore_in_progress`` marker is still set
+    before staging but is ADVISORY logging only — never gated on. The
+    ``/proc`` sample of ``scanner.py`` processes is a diagnostic too; only
+    the lock probe for older-build scanners (which take no admission
+    claim) still refuses.
     """
     f = request.files.get("file")
     if not f:
         return jsonify({"status": "error", "message": "No file uploaded"}), 400
-    cfg = Config()
-    db  = get_db()
-    try:
-        pid = db.get_scan_pid()
-        if pid and _pid_is_scanner(pid):
-            return jsonify({"status": "error", "message": "Stop the running scan before restoring"}), 409
-    finally:
-        release_db(db)
-    # Validate SQLite magic header
+    # Validate SQLite magic header first: a request rejected below must not
+    # have left any state behind.
     head = f.read(16)
     if not head.startswith(b"SQLite format 3"):
         return jsonify({"status": "error", "message": "Not a SQLite database file"}), 400
+    cfg = Config()
     db_path = cfg.DB_FILE
+
+    # ── Admission barrier (round-4 fix 2) ──
+    # The EXCLUSIVE claim of BASE_DIR/scan-locks/admission.lock, taken
+    # BEFORE any preflight and held through staging, publication and handle
+    # turnover. Every scanner (queue child, CLI, scheduled/manual/requeue)
+    # and every scan-affecting writer holds the SHARED claim for the
+    # duration of its work, so this is what actually excludes them: a
+    # scanner that starts now cannot get its claim and exits 6; a scanner
+    # mid-work keeps us out until it finishes. The bounded wait gives
+    # running scanners time to drain; a timeout refuses (409). A lock
+    # storage that cannot be used is a probe failure (503 with the errno).
+    with contextlib.ExitStack() as stack:
+        try:
+            exclusive = stack.enter_context(
+                admission_exclusive(cfg.BASE_DIR, RESTORE_ADMISSION_WAIT_SECONDS))
+        except OSError as e:
+            return jsonify({"status": "error",
+                            "message": f"Scan lock storage under BASE_DIR is unusable "
+                                       f"(errno {_errno_name(e)}: {e.strerror}); "
+                                       "BASE_DIR must be on a local flock-capable filesystem — "
+                                       "retry after fixing it"}), 503
+        if not exclusive:
+            return _restore_refused_admission(cfg)
+        return _restore_db_holding_admission(cfg, db_path, f, head)
+
+
+def _restore_refused_admission(cfg):
+    """The 409 for a restore that could not take the exclusive admission
+    claim within RESTORE_ADMISSION_WAIT_SECONDS (round-5b fix 2).
+
+    The refusal names what actually holds the barrier, told apart by a
+    SHARED probe of the same lock: it is refused while another restore
+    holds the exclusive claim, and granted while the holders are the
+    shared claims of scanners and scan-affecting writers. The dispatcher
+    pause (``poller_pause_until``, two minutes) is written only under that
+    shared claim — a scan-affecting database write like any other, never
+    beside the barrier — and only when shared claims are what kept us out;
+    it is ADVISORY (it asks the dispatcher to hold new launches so running
+    scans drain before the retry). What defers a scanner during a restore
+    is the exclusive claim itself, and this request does not hold it."""
+    try:
+        with admission_shared(cfg.BASE_DIR) as probe:
+            shared_holders = bool(probe)
+            running = _scanners_visible() if shared_holders else []
+            if shared_holders:
+                db = get_db()
+                try:
+                    until = datetime.datetime.fromtimestamp(
+                        time.time() + RESTORE_RETRY_PAUSE_SECONDS,
+                        tz=datetime.timezone.utc).isoformat()
+                    db.set_poller_state("poller_pause_until", until)
+                finally:
+                    release_db(db)
+    except OSError as e:
+        return jsonify({"status": "error",
+                        "message": f"Scan lock storage under BASE_DIR is unusable "
+                                   f"(errno {_errno_name(e)}: {e.strerror}); "
+                                   "BASE_DIR must be on a local flock-capable filesystem — "
+                                   "retry after fixing it"}), 503
+    if not shared_holders:
+        return jsonify({"status": "error",
+                        "message": "Another database restore holds the admission barrier "
+                                   "(exclusive claim) — retry once it finishes"}), 409
+    return jsonify({"status": "error",
+                    "message": f"Scanners hold the admission barrier after "
+                               f"{RESTORE_ADMISSION_WAIT_SECONDS:.0f}s — scanners or scan-affecting "
+                               f"writers are mid-work (shared claims"
+                               + (f"; {len(running)} scanner.py process(es) visible in /proc"
+                                  if running else "")
+                               + f"). New queue launches are paused for "
+                               f"{RESTORE_RETRY_PAUSE_SECONDS // 60} minutes — an advisory hint to "
+                               "the dispatcher so they drain; what defers scanners during a restore "
+                               "is its exclusive claim. Retry once they finish"}), 409
+
+
+def _errno_name(e: OSError) -> str:
+    return __import__("errno").errorcode.get(e.errno or 0, str(e.errno))
+
+
+def _scanners_visible() -> list:
+    """scanner.py processes visible in /proc — a DIAGNOSTIC since round-4
+    fix 2 (same PID namespace and uid, argv basename match): the admission
+    barrier, not this sample, is what excludes scanners."""
+    try:
+        from poller import scanner_processes
+        return scanner_processes()
+    except Exception:  # pragma: no cover - defensive
+        return []
+
+
+def _restore_db_holding_admission(cfg, db_path: str, f, head: bytes):
+    """Preflight, staging and publication of a restore, run while the
+    caller holds the EXCLUSIVE admission claim (api_restore_db)."""
+    global _publishing  # module-shared admission state, not a local
+    db  = get_db()
+    try:
+        pid = db.get_scan_pid()
+        active = db.scan_active()
+        if (pid and _pid_is_scanner(pid)) or (active and _pid_is_scanner(active[0])):
+            return jsonify({"status": "error", "message": "Stop the running scan before restoring"}), 409
+        # A scanner holding a per-file or full-scan lock is mid-work on this
+        # library even when /proc cannot see it (other PID namespace,
+        # renamed module) — a scanner of an OLDER build, which does not take
+        # the admission claim: refuse (round-2 fix 4, kept as the legacy
+        # net). A lock storage that cannot be probed (flock unsupported,
+        # read-only BASE_DIR, a directory or file that cannot be opened) is
+        # NOT "held": refuse with the errno instead of a misleading count
+        # (round-3 fix 5, round-4 fix 4).
+        try:
+            held = held_scan_locks(cfg.BASE_DIR)
+        except OSError as e:
+            return jsonify({"status": "error",
+                            "message": f"Scan locks under BASE_DIR are unusable (errno {_errno_name(e)}: {e.strerror}); "
+                                       "BASE_DIR must be on a local flock-capable filesystem — "
+                                       "retry after fixing it"}), 503
+        if held:
+            return jsonify({"status": "error",
+                            "message": f"{len(held)} scan lock(s) held — a scanner is mid-file; "
+                                       "retry once it finishes"}), 409
+        # Diagnostic only (round-4 fix 2): barrier-aware scanners hold the
+        # shared claim, so none can be running now; a visible scanner.py is
+        # one of an older build or another deployment, logged for the
+        # operator. Nothing is gated on it.
+        running = _scanners_visible()
+        if running:
+            log.warning("Restore admitted while %d scanner.py process(es) are visible in /proc "
+                        "(pid %s): they hold no admission claim (older build or foreign); the "
+                        "per-file lock probe above is their only net", len(running), running)
+        # The restore_in_progress marker is ADVISORY (round-4 fix 2): set
+        # before staging for the log/diagnostics, never gated on — the
+        # barrier above is what excludes scanners. Cleared after publication
+        # and on failure. (Under _db_lock like every other row write here:
+        # the shared connection is not safe for concurrent writers.)
+        with _db_lock:
+            db.set_restore_in_progress()
+    finally:
+        release_db(db)
     # Request-private stage in the DB directory: same filesystem for the
     # atomic os.replace, and no other request can touch this pathname.
     tmp_path = os.path.join(
@@ -1595,8 +2111,32 @@ def api_restore_db():
             if stale.exists():
                 try: stale.unlink()
                 except OSError: pass
+        # Nothing was published: the live database keeps running and must
+        # not keep quiescing scanners (round-2 fix 4).
+        _clear_restore_marker(db_path)
         return jsonify({"status": "error", "message": "Restore failed"}), 500
+    # Published: the marker lived in the replaced file. Lift it explicitly
+    # on the published database too (a backup never carries one — see
+    # _DISCARDED_STATE_KEYS — but the barrier must not depend on that).
+    _clear_restore_marker(db_path)
     return jsonify({"status": "ok"})
+
+
+def _clear_restore_marker(db_path: str) -> None:
+    """Lift the restore quiesce on whichever database file is live at
+    *db_path* right now — the restored one after publication, the untouched
+    one after a failure. A direct connection: the shared handle is retired
+    around publication and must not be acquired here."""
+    try:
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute("DELETE FROM state WHERE key = ?",
+                        (Database.RESTORE_IN_PROGRESS_KEY,))
+            con.commit()
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        log.warning("Could not clear the restore marker: %s", e)
 
 
 # Stage files are request-private (pid+thread+random suffix). If the process
@@ -1680,6 +2220,25 @@ def _live_pids():
 # Everything else uploaded (triggers, views, web_sessions content) is
 # discarded: the schema comes from trusted DDL only.
 _RESTORE_TABLES = ("files", "errors", "state", "lifetime_stats")
+# Columns a backup may predate: imported when present, left at the trusted
+# DDL's default otherwise. Old backups still restore; a restored row
+# without scan_hash/verdict_hash simply falls back to the size/mtime
+# heuristic, without missing_since it is not purgeable, without
+# missing_mount (round 5) it is not purgeable either until it is
+# re-labelled, at revision 0 it is a fresh version for compare-and-set —
+# all fail closed.
+_RESTORE_OPTIONAL_COLUMNS = {
+    "files": ("scan_hash", "verdict_hash", "missing_since", "missing_mount", "revision",
+              # round 7: the row identity a purge confirmation binds to; a backup
+              # that predates it restores rows without one and the first open
+              # after the restore assigns fresh ones
+              "incarnation",
+              # round 8: operator intent (verb, revision, version fingerprint),
+              # its application status and reason, the media's actual path, a
+              # kept redundant copy and the move-provenance record
+              "intent_verb", "intent_revision", "intent_hash", "application",
+              "application_reason", "media_path", "redundant_copy", "move_provenance"),
+}
 _RESTORE_TABLE_COLUMNS = {
     "files": {
         "path", "name", "size", "mtime", "status", "review_state", "flagged",
@@ -1720,15 +2279,65 @@ def _v_real(v):
         raise ValueError("expected REAL, got " + type(v).__name__)
     return v
 
+def _v_revision(v):
+    """revision: NOT NULL INTEGER in the trusted DDL; a source that
+    predates the NOT NULL constraint may carry NULL → 0 (a fresh version)."""
+    if v is None:
+        return 0
+    return _v_int(v)
+
+def _v_nullable_int(v):
+    """An optional INTEGER column (round 8: intent_revision): NULL allowed,
+    otherwise a true int (never a bool or a float)."""
+    if v is None:
+        return v
+    return _v_int(v)
+
+def _v_application(v):
+    """The application status of an operator intent (round 8): NULL (no
+    intent), 'pending', 'applied' or 'failed'; anything else rejects the
+    restore. A restored 'pending' is rewritten to 'failed' by _import_table
+    — nobody applies a decision this install never recorded."""
+    if v is None:
+        return v
+    return _v_enum({"pending", "applied", "failed"})(v)
+
+# Enum-like TEXT columns: a value the application does not know (any
+# foreign token) must not be published as if it were a valid state
+# (round-1 fix 1). 'flagged' is the pre-v0.6 status value old backups carry.
+def _v_enum(allowed):
+    def validate(v):
+        if v is None:
+            return v
+        if not isinstance(v, str) or v not in allowed:
+            raise ValueError("expected one of " + ", ".join(sorted(allowed)))
+        return v
+    return validate
+
 # NULL allowed only where the trusted DDL allows it.
 _RESTORE_TABLE_VALIDATORS = {
     "files": {
         "path": _v_text, "name": _v_text, "size": _v_int, "mtime": _v_real,
-        "status": _v_text, "review_state": _v_text, "flagged": _v_int,
+        "status": _v_enum({"ok", "error", "missing", "flagged"}),
+        "review_state": _v_enum({"pending", "approved", "quarantined", "rejected"}),
+        "flagged": _v_int,
         "flag_reason": _v_text, "nsfw_confidence": _v_real,
         "quarantine_path": _v_text, "source_retained": _v_int,
         "state_updated_at": _v_text, "state_source": _v_text,
         "updated_at": _v_text, "arr_result": _v_text,
+        # optional (v1.0.12 round 2/5) columns, see _RESTORE_OPTIONAL_COLUMNS
+        "scan_hash": _v_text, "verdict_hash": _v_text,
+        "missing_since": _v_text, "missing_mount": _v_text, "revision": _v_revision,
+        "incarnation": _v_text,
+        # optional (v1.0.12 round 8) columns: the operator intent, its
+        # application and the media's location. A restored PENDING intent
+        # is not pending here — nobody recorded it on this install — so the
+        # application is reset to applied (the verdict stands, nothing is
+        # re-applied on the next scan); a 'failed' one is kept as failed.
+        "intent_verb": _v_text, "intent_revision": _v_nullable_int,
+        "intent_hash": _v_text, "application_reason": _v_text,
+        "media_path": _v_text, "redundant_copy": _v_text, "move_provenance": _v_text,
+        "application": _v_application,
         # NOT NULL columns: never None
         "__notnull__": ("path", "name", "size", "mtime", "status",
                         "review_state", "flagged", "source_retained",
@@ -1785,6 +2394,7 @@ def _import_backup_to_stage(tmp_path: str, rid, rexp) -> None:
     """
     upload = tmp_path + ".upload"
     os.replace(tmp_path, upload)
+    extra_by_table = {}
     try:
         src = sqlite3.connect(f"file:{upload}?mode=ro", uri=True)
         try:
@@ -1801,6 +2411,9 @@ def _import_backup_to_stage(tmp_path: str, rid, rexp) -> None:
                     raise RuntimeError(
                         f"backup table '{table}' is missing columns "
                         f"{sorted(missing)}")
+                # Optional columns the backup predates are simply not read.
+                extra_by_table[table] = tuple(
+                    c for c in _RESTORE_OPTIONAL_COLUMNS.get(table, ()) if c in have)
             if rid and rexp and int(rexp) > int(time.time()):
                 seed_rid = _rid_hash(rid)
                 seed_exp = int(rexp)
@@ -1819,7 +2432,8 @@ def _import_backup_to_stage(tmp_path: str, rid, rexp) -> None:
             con.execute("DELETE FROM lifetime_stats")
             con.execute("DELETE FROM files")
             for table in _RESTORE_TABLES:
-                _import_table(f"file:{upload}?mode=ro", con, table)
+                _import_table(f"file:{upload}?mode=ro", con, table,
+                              extra_by_table.get(table, ()))
             con.commit()
             if seed_rid:
                 staged.create_web_session(seed_rid, seed_exp,
@@ -1866,7 +2480,22 @@ def _import_backup_to_stage(tmp_path: str, rid, rexp) -> None:
 # meaningless in this install, and a foreign/malformed value (e.g. TEXT
 # "unavailable") must never reach the live API consumers. All other state
 # keys are imported under the standard validators.
-_DISCARDED_STATE_KEYS = {"scan_pid"}
+#   scan_pid            — a full scan's launch marker there
+#   scan_active         — the ACTIVE scan's own registration there (round 8)
+#   poller_pause_until  — a launcher pause hint tied to that host's clock
+#   restore_in_progress — the restore quiesce marker (round-2 fix 4): a
+#                         published backup must never defer scanners here
+#   missing_candidates  — transient absence observations of that host's
+#                         sweeps (round-2 fix 1): a restored candidate must
+#                         not label a file on one observation here
+#   watch_root_identity — that host's mount-identity observations and trust
+#                         streaks (round-3 fix 6): trust is rebuilt here by
+#                         three fresh sweeps after a restore; a restored
+#                         streak could trust a mount this host never saw
+#   watch_root_mismatch — the legacy mismatch note tied to those roots
+_DISCARDED_STATE_KEYS = {"scan_pid", "scan_active", "poller_pause_until",
+                         "restore_in_progress", "missing_candidates",
+                         "watch_root_identity", "watch_root_mismatch"}
 
 # Recognized persistent cursor keys with numeric semantics: a non-numeric
 # value cannot be published (the poller would crash on int() forever), so
@@ -1877,7 +2506,10 @@ _DISCARDED_STATE_KEYS = {"scan_pid"}
 # numeric cursor. Consumers additionally parse defensively (None on a bad
 # value), so a foreign value that reaches the live state by another path
 # cannot crash the poller either.
-_CURSOR_STATE_KEYS = ("sonarr_last_id", "radarr_last_id")
+# Each event type has its own cursor (round-1 fix 2): the import keys keep
+# their historical names, rename streams add a "_renamed" infix.
+_CURSOR_STATE_KEYS = ("sonarr_last_id", "radarr_last_id",
+                      "sonarr_renamed_last_id", "radarr_renamed_last_id")
 
 
 def _valid_cursor(v) -> bool:
@@ -1892,15 +2524,15 @@ def _valid_cursor(v) -> bool:
         return False
 
 
-def _import_table(src_uri: str, dest_con, table: str) -> None:
+def _import_table(src_uri: str, dest_con, table: str, extra_cols=()) -> None:
     """Copy *table* from the read-only upload into *dest_con*, streaming in
     batches with explicit row/value budgets. Every value passes the
     application's type/nullability validators BEFORE insertion; a bad row
     aborts the whole restore. Values are bound as parameters (never
-    interpolated SQL)."""
+    interpolated SQL). *extra_cols* are optional columns the backup has."""
     src = sqlite3.connect(src_uri, uri=True)
     try:
-        use = sorted(_RESTORE_TABLE_COLUMNS[table])
+        use = sorted(_RESTORE_TABLE_COLUMNS[table] | set(extra_cols))
         validators = _RESTORE_TABLE_VALIDATORS[table]
         notnull = set(validators["__notnull__"])
         q = f"SELECT {', '.join(use)} FROM {table}"
@@ -1942,6 +2574,19 @@ def _import_table(src_uri: str, dest_con, table: str) -> None:
                     raise RuntimeError(
                         f"backup row {total_rows} of '{table}' has an "
                         f"invalid value for '{col}': {e}") from e
+            if table == "files" and "application" in use:
+                # A decision that was PENDING when the backup was taken was
+                # never recorded on this install: it is published as failed
+                # with the reason, never as pending (nothing is re-applied
+                # by the next scan) and never as if completed (round 8).
+                idx = use.index("application")
+                if clean[idx] == "pending":
+                    clean[idx] = "failed"
+                    if "application_reason" in use:
+                        clean[use.index("application_reason")] = (
+                            "the decision was pending when this backup was taken and was "
+                            "not applied after the restore; repeat the action if it is "
+                            "still wanted")
             batch.append(clean)
             if len(batch) >= _IMPORT_BATCH_ROWS:
                 dest_con.executemany(insert, batch)
@@ -2104,29 +2749,75 @@ def _pid_is_scanner(pid: int) -> bool:
     return any(b"scanner.py" in part for part in cmdline.split(b"\x00"))
 
 
+def _live_scan_pid() -> "tuple[int | None, str | None]":
+    """(pid, token) of the ACTIVE scan registration when its pid is a live
+    scanner process, else (None, None). Only the scan's own registration —
+    written by the scan that holds the full-scan lock — counts (round-8
+    fix 5); the launch marker is not consulted here."""
+    with db_lease() as db:
+        active = db.scan_active()
+    if active is None:
+        return None, None
+    pid, token = active
+    if not _pid_is_scanner(pid):
+        return None, None
+    return pid, token
+
+
 @app.route("/api/scan/status")
 def api_scan_status():
-    with db_lease() as db:
-        pid = db.get_scan_pid()
-        if pid:
-            if _pid_is_scanner(pid):
-                return jsonify({"running": True, "pid": pid})
-            log.info("Clearing stale scan pid %d (not the scanner)", pid)
-            db.clear_scan_pid()
-    return jsonify({"running": False})
+    # Read, check and (conditional) clear in ONE admitted operation
+    # (round-7 fix 5, round-8 fix 5): the ACTIVE registration is read under
+    # the shared admission claim, and a stale one (its pid is no longer a
+    # scanner) is cleared only if the registration is STILL the one
+    # observed — a newer registration published meanwhile is not erased.
+    # The launch marker is never what "running" means.
+    try:
+        with _operator_claim(Config()):
+            with db_lease() as db:
+                active = db.scan_active()
+                pid = active[0] if active else None
+                if active and not _pid_is_scanner(pid):
+                    log.info("Clearing stale active-scan registration (pid %d is not the scanner)", pid)
+                    db.clear_scan_active(active[1])
+                    pid = None
+    except _Refused as e:
+        # A restore holds admission: nothing is cleared (the stale
+        # registration survives until the next probe); the answer is
+        # read-only and VERIFIED — a stale or unverified value never reads
+        # as running (round-8 fix 5).
+        log.info("Stale active-scan registration kept: %s", e.message)
+        pid, _ = _live_scan_pid()
+    return jsonify({"running": pid is not None})
 
 
 @app.route("/api/scan/stop", methods=["POST"])
 def api_scan_stop():
-    with db_lease() as db:
-        pid = db.get_scan_pid()
-        if not pid or not _pid_is_scanner(pid):
-            if pid:
-                db.clear_scan_pid()
-            return jsonify({"status": "not_running"})
-        # Clear the PID — scanner checks between files and exits gracefully
-        # Do NOT send SIGTERM; that kills the process mid-file and closes the log pipe
-        db.clear_scan_pid()
+    # Read, check and clear in ONE admitted operation (round-6 fix 5,
+    # round-7 fix 5, round-8 fix 5): Stop keys on the ACTIVE scan's
+    # registration and clears only the token actually observed — the scan's
+    # stop polling keys on that same token. A launch marker is not touched:
+    # a child that has not registered yet is not an active scan, and a
+    # newer marker never revives the scan being stopped.
+    cfg = Config()
+    try:
+        with _operator_claim(cfg):
+            with db_lease() as db:
+                active = db.scan_active()
+                if not active:
+                    return jsonify({"status": "not_running"})
+                pid, token = active
+                if not _pid_is_scanner(pid):
+                    db.clear_scan_active(token)
+                    return jsonify({"status": "not_running"})
+                # Clear the OBSERVED registration — scanner checks between
+                # files (keyed on its token) and exits gracefully. Do NOT
+                # send SIGTERM; that kills the process mid-file and closes
+                # the log pipe.
+                if not db.clear_scan_active(token):
+                    return jsonify({"status": "not_running"})
+    except _Refused as e:
+        return jsonify({"status": "error", "message": e.message}), e.status
     log.info("Scan stop requested — scanner will stop after current file (pid %d)", pid)
     return jsonify({"status": "stopping"})
 
@@ -2147,11 +2838,16 @@ def api_remove_rejected():
             row = db.find_file_by_stem(stem)
             if not row or row["review_state"] != "rejected":
                 continue
-            # Delete sheet if exists
-            sheet = resolve_sheet(cfg.OUTPUT_DIR, row["path"])
-            if sheet.exists():
-                sheet.unlink()
-            db.delete_file(row["path"])
+            try:
+                with _operator_claim(cfg, row["path"]):
+                    # Delete sheet if exists
+                    sheet = resolve_sheet(cfg.OUTPUT_DIR, row["path"])
+                    if sheet.exists():
+                        sheet.unlink()
+                    db.delete_file(row["path"])
+            except _Refused as e:
+                log.warning("Remove-rejected for %s refused: %s", stem, e.message)
+                continue
             done.append(stem)
     return jsonify({"status": "ok", "removed": done})
 
@@ -2176,21 +2872,73 @@ def api_logs():
 @app.route("/api/scan", methods=["POST"])
 def api_scan():
     cfg = Config()
+    # The barrier BEFORE the response and before the PID is written (round-5
+    # fix 3, reworded round-6 fix 5): the shared claim is held across the
+    # launch, so a restore that holds or is about to take the exclusive
+    # claim is answered with an explicit "deferred", and a lock storage
+    # that cannot be used is a 503 with the errno. A restore cannot start
+    # publishing while a shared claim is held, so the handle used to write
+    # the PID cannot block on it either. The response says "spawned": the
+    # claim is released on the response and the child takes its own, so
+    # the launch is all this route can honestly promise.
+    try:
+        with _operator_claim(cfg):
+            return _launch_full_scan(cfg)
+    except _Refused as e:
+        if e.status == 409:
+            return jsonify({"status": "deferred",
+                            "message": "deferred: a database restore is in progress; "
+                                       "start the scan again once it finishes"}), 409
+        return jsonify({"status": "error", "message": e.message}), e.status
+
+
+def _launch_full_scan(cfg):
+    """Start the manual full scan under the caller's shared admission claim:
+    answer 503 while launches are stopped (checked BEFORE already_running —
+    round-4 fix 4: a system that is shutting down relaunches nothing), then
+    launch tracked and record the PID. The response says "spawned", not
+    "started" (round-6 fix 5): the shared claim is held only across the
+    launch and released on the response, and the child takes its own claim
+    when it runs — a restore that takes the barrier in between defers the
+    child (exit 6), which is why nothing here promises the scan actually
+    started. The status endpoint (and the child's own active-scan
+    registration, round-8 fix 5) say what really runs."""
+    from poller import admitting, spawn_scanner
+    if not admitting():
+        return jsonify({"status": "error",
+                        "message": "Scans are stopping (shutdown in progress); try again after restart"}), 503
     with db_lease() as db:
-        # Check if already running
+        # An ACTIVE scan (registered by the scan that holds the full-scan
+        # lock, round-8 fix 5) means already running; a stale registration
+        # (pid no longer a scanner) is cleared only by its observed token.
+        active = db.scan_active()
+        if active:
+            if _pid_is_scanner(active[0]):
+                return jsonify({"status": "already_running", "pid": active[0]})
+            db.clear_scan_active(active[1])
+        # A launch marker naming a live scanner is a child that has not yet
+        # registered (it may still defer): not started twice either.
         existing_pid = db.get_scan_pid()
         if existing_pid:
             if _pid_is_scanner(existing_pid):
                 return jsonify({"status": "already_running", "pid": existing_pid})
-            db.clear_scan_pid()
-    proc = subprocess.Popen(
-        [sys.executable, SCANNER, "--scan"],
-        stdout=open(cfg.LOG_FILE, "a"),
-        stderr=subprocess.STDOUT,
-    )
+            db.clear_scan_pid(expected=existing_pid)   # only the stale value observed
+    # Tracked launch (round-3 fix 5): the manual scan runs in its own
+    # session and is terminated by the SIGTERM shutdown with the rest.
+    try:
+        proc = spawn_scanner([sys.executable, SCANNER, "--scan"], cfg.LOG_FILE,
+                             "manual full scan")
+    except OSError as e:
+        return jsonify({"status": "error", "message": f"Could not launch scanner: {e}"}), 500
+    if proc is None:
+        return jsonify({"status": "error",
+                        "message": "Scans are stopping (shutdown in progress); try again after restart"}), 503
     with db_lease() as db:
-        db.set_scan_pid(proc.pid)
-    return jsonify({"status": "started", "pid": proc.pid})
+        # A LAUNCH marker (round-7 fix 5), written only while no marker is
+        # recorded: the child publishes its own PID when it really runs, and
+        # the status endpoint says what runs — the marker alone proves nothing.
+        db.set_scan_pid(proc.pid, expected=None)
+    return jsonify({"status": "spawned", "pid": proc.pid})
 
 
 # ── Helpers ───────────────────────────────────────────────────────

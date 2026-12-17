@@ -142,13 +142,17 @@ class Round5FixTests(unittest.TestCase):
                 headers={"X-CSRF-Token": csrf})
 
         if mode == "quarantine":
-            real = s.relocate
+            # Round 6: the quarantine route carries the decision out through
+            # scanner.apply_operator_decision, whose move is the relocate
+            # imported INTO the scanner module — the seam moves with it.
+            import scanner
+            real = scanner.relocate
 
             def delay(*a, **kw):
                 entered.set()
                 assert release.wait(10)
                 return real(*a, **kw)
-            context = patch.object(s, "relocate", delay)
+            context = patch.object(scanner, "relocate", delay)
         else:
             real = Database.set_review_state
 

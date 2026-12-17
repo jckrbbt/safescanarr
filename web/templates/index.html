@@ -214,13 +214,28 @@
       <!-- ── STATS ─────────────────────────────────────────── -->
       <div id="page-stats" class="page">
         <div class="page-header">
-          <h1>Lifetime Stats</h1>
+          <h1>Stats</h1>
           <div class="header-actions">
             <button class="btn btn-secondary" onclick="loadStats(); loadStatsPage()">↻ Refresh</button>
           </div>
         </div>
+        <p class="hint">Total / Approved / Quarantined / Rejected are historical lifetime counters that survive record cleanup and keep counting events for records that later went missing or were deleted; Pending is the current review queue and excludes orphaned "missing" records.</p>
         <div id="stats-state" class="state-container"></div>
         <div id="stats-content" class="stats-grid"></div>
+        <details id="missing-section" class="stats-panel" style="display:none">
+          <summary>Missing files (<span id="missing-count">0</span>)</summary>
+          <p class="hint">Records whose file is no longer on disk (renamed upgrade, re-release, renumbering). They are kept out of the state tabs and are never deleted automatically — the one exception is a rename whose new file carries exactly the same sampled content fingerprint as a missing record with a verdict: the verdict moves to the new path and the old record is retired (the retired record is not re-labelled if the old path reappears; a later scan of that path creates a new record). A record can be removed only after 7 days of confirmed absence on a trusted watch folder that contains the operator-created <code>.safescanarr-root</code> sentinel file on the folder's own mount — without that file (create it once by hand in each watch folder) nothing is ever removed, and the result lists that as the reason. The purge removes exactly the rows listed here, at the revision you saw; anything that changes meanwhile is kept and reported. A record whose file sits on a nested mount inside a watch folder is kept with a reason telling you to configure that mount as its own watch folder; a label also needs the mount that verifiably backed the file while it was still present, so an outage of a nested mount authorizes nothing. Purging removes records and their own contact sheets only; it never touches media files.</p>
+          <div class="header-actions" style="margin:8px 0 12px">
+            <button id="missing-purge" class="btn btn-danger btn-sm" onclick="purgeMissing()">🗑 Purge missing records</button>
+          </div>
+          <div id="missing-list"></div>
+        </details>
+        <!-- The result/refusal notice sits OUTSIDE the collapsible section
+             (round-6 fix 6): it stays readable while the section is hidden —
+             a failed list load, a refused purge, or a purge whose list
+             refreshed meanwhile — and loadMissingList clears it on
+             recovery. -->
+        <span id="missing-result" class="test-result"></span>
       </div>
 
       <!-- ── CONFIG ────────────────────────────────────────── -->
@@ -456,7 +471,7 @@
 
           <section class="config-section">
             <h2>Database</h2>
-            <p class="hint">Clean Database removes records for files that no longer exist on disk or are outside your watch folders.</p>
+            <p class="hint">Clean Database removes records that have been labelled missing for at least 7 days and are confirmed gone again now, on a trusted watch folder that contains the operator-created <code>.safescanarr-root</code> sentinel file on the folder's own mount (the same protection as "Purge missing records"). Records whose file is merely absent right now, outside your watch folders, or on a mount that is not the watch folder's own or changed since the record was labelled are kept; a contact sheet is not required (only a sheet owned by the removed record is deleted with it). Clean reports only how many records were kept, and skips quarantined records. Media files are never touched.</p>
             <button class="btn btn-secondary" onclick="cleanDatabase()">🧹 Clean Database</button>
             <div id="clean-db-result" class="test-result" style="margin-top:8px"></div>
 
